@@ -40,11 +40,11 @@ protocol versions are rejected explicitly. See the
 
 ## Install And Run
 
-Install it with Homebrew from this repository:
+Install it with Homebrew from the shared personal tap:
 
 ```sh
-brew tap backrunner/peerline https://github.com/backrunner/peerline
-brew install backrunner/peerline/peerline
+brew tap backrunner/tap
+brew install backrunner/tap/peerline
 peerline --help
 ```
 

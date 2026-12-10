@@ -276,7 +276,7 @@ jobs:
     if: ${{ needs['github-release'].result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -297,23 +297,40 @@ jobs:
       - name: Generate Homebrew formula
         run: npm run homebrew:formula -- --dist dist-assets --output Formula/peerline.rb
 
-      - name: Commit Homebrew formula
+      - name: Upload Homebrew formula
+        uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: Formula/peerline.rb
+
+      - name: Push Homebrew formula to personal tap
         shell: bash
         env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'backrunner/homebrew-tap' }}
         run: |
           set -euo pipefail
-
-          version="$(node -p "require('./package.json').version")"
-          git add Formula/peerline.rb
-          if git diff --cached --quiet; then
-            echo "Homebrew formula is already up to date."
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning title=Homebrew tap push skipped::Set HOMEBREW_TAP_TOKEN secret to auto-update ${TAP_REPO}. Formula uploaded as artifact."
             exit 0
           fi
-
+          version="$(node -p "require('./package.json').version")"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Formula
+          cp Formula/peerline.rb tap-repo/Formula/peerline.rb
+          cd tap-repo
+          if git diff --quiet -- Formula/peerline.rb && [ -z "$(git ls-files --others --exclude-standard Formula/peerline.rb)" ]; then
+            echo "Homebrew formula in ${TAP_REPO} is already up to date."
+            exit 0
+          fi
           git \
             -c user.name=BackRunner \
             -c user.email=dev@backrunner.top \
             -c commit.gpgsign=false \
-            commit -m "chore: update homebrew formula to ${version}"
-          git push origin "HEAD:${DEFAULT_BRANCH}"
+            add Formula/peerline.rb
+          git \
+            -c user.name=BackRunner \
+            -c user.email=dev@backrunner.top \
+            -c commit.gpgsign=false \
+            commit -m "chore(peerline): update formula to ${version}"
+          git push origin HEAD
