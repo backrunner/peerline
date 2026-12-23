@@ -1,9 +1,11 @@
 use peerline_rendezvous_model::{
-    HEADER_SIGNATURE, HEADER_TIMESTAMP, HEADER_VERSION, I2pEndpoint, PeerDescriptor,
-    PublicTunnelEndpoint, RENDEZVOUS_DEFAULT_MAX_TTL_SECS, RENDEZVOUS_DESCRIPTOR_PROTOCOL_VERSION,
-    RendezvousDiscoverRequest, RendezvousDiscoverResponse, RendezvousRecord,
-    RendezvousRegisterRequest, RendezvousRegisterResponse, RendezvousUnregisterResponse,
-    TorOnionEndpoint, request_path_and_query, verify_peerline_request_signature,
+    HEADER_SIGNATURE, HEADER_TIMESTAMP, HEADER_VERSION, I2pEndpoint, MAX_DIRECT_ENDPOINTS,
+    MAX_I2P_ENDPOINTS, MAX_LIBP2P_ENDPOINTS, MAX_PUBLIC_ENDPOINTS, MAX_TOR_ENDPOINTS,
+    PeerDescriptor, PublicTunnelEndpoint, RENDEZVOUS_DEFAULT_MAX_TTL_SECS,
+    RENDEZVOUS_DESCRIPTOR_PROTOCOL_VERSION, RendezvousDiscoverRequest, RendezvousDiscoverResponse,
+    RendezvousRecord, RendezvousRegisterRequest, RendezvousRegisterResponse,
+    RendezvousUnregisterResponse, TorOnionEndpoint, request_path_and_query,
+    verify_peerline_request_signature,
 };
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -24,11 +26,6 @@ const LEGACY_TRANSFER_DESCRIPTOR_PROTOCOL_VERSION: u16 = 2;
 const DEFAULT_DISCOVER_LIMIT: u32 = 32;
 const MAX_DISCOVER_LIMIT: u32 = 128;
 const MAX_REQUEST_BYTES: usize = 32 * 1024;
-const MAX_DIRECT_ENDPOINTS: usize = 8;
-const MAX_LIBP2P_ENDPOINTS: usize = 24;
-const MAX_PUBLIC_ENDPOINTS: usize = 8;
-const MAX_TOR_ENDPOINTS: usize = 8;
-const MAX_I2P_ENDPOINTS: usize = 8;
 const MAX_ENDPOINT_LEN: usize = 256;
 const MAX_ENDPOINT_PROVIDER_LEN: usize = 64;
 const RATE_WINDOW_MS: i64 = 60_000;
@@ -1188,8 +1185,7 @@ mod tests {
 
         descriptor.tor_endpoints.clear();
         descriptor.i2p_endpoints = vec![I2pEndpoint {
-            url: "ws://abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz.b32.i2p/"
-                .into(),
+            url: "ws://abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz.b32.i2p/".into(),
         }];
         assert!(validate_descriptor(&descriptor).is_ok());
     }

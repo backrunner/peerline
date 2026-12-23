@@ -65,6 +65,10 @@ impl fmt::Debug for RendezvousClientIdentity {
 }
 
 impl RendezvousConfig {
+    pub fn is_available(&self) -> bool {
+        !usable_endpoints(self).is_empty()
+    }
+
     pub fn disabled() -> Self {
         Self {
             endpoints: Vec::new(),
@@ -140,6 +144,17 @@ pub async fn publish_peer_descriptor(
     descriptor: &PeerDescriptor,
     config: &RendezvousConfig,
 ) -> anyhow::Result<()> {
+    register_descriptor(name, code, descriptor, config)
+        .await
+        .map(|_| ())
+}
+
+async fn register_descriptor(
+    name: &HumanName,
+    code: &HumanCode,
+    descriptor: &PeerDescriptor,
+    config: &RendezvousConfig,
+) -> anyhow::Result<bool> {
     let usable_endpoints = usable_endpoints(config);
     if usable_endpoints.is_empty() {
         if config.endpoints.iter().any(is_default_private_endpoint)
@@ -149,16 +164,18 @@ pub async fn publish_peer_descriptor(
                 "skipping private rendezvous endpoint because no client identity is configured"
             );
         }
-        return Ok(());
+        return Ok(false);
     }
 
     let namespace = rendezvous_namespace(name, code);
+    let mut descriptor = descriptor.clone();
+    descriptor.limit_http_endpoints();
     let request = RendezvousRegisterRequest {
         ttl_seconds: config
             .registration_ttl
             .as_secs()
             .clamp(1, u64::from(u32::MAX)) as u32,
-        descriptor: descriptor.clone(),
+        descriptor,
     };
     let body = serde_json::to_vec(&request)?;
     let client = client(config)?;
@@ -176,14 +193,14 @@ pub async fn publish_peer_descriptor(
                     tracing::info!(
                         endpoint = %endpoint,
                         namespace = %namespace,
-                        peer_id = %descriptor.peer_id,
+                        peer_id = %request.descriptor.peer_id,
                         "rendezvous registration accepted"
                     );
                 } else {
                     tracing::info!(
                         endpoint = %endpoint,
                         namespace = %namespace,
-                        peer_id = %descriptor.peer_id,
+                        peer_id = %request.descriptor.peer_id,
                         status = %response.status(),
                         "rendezvous registration refreshed"
                     );
@@ -206,7 +223,7 @@ pub async fn publish_peer_descriptor(
         tracing::warn!(namespace = %namespace, "no rendezvous endpoint accepted the registration");
     }
 
-    Ok(())
+    Ok(published > 0)
 }
 
 pub fn publish_peer_descriptor_background(
@@ -294,6 +311,7 @@ pub struct RendezvousRegistrationGuard {
     active: bool,
     descriptor_tx: Option<watch::Sender<PeerDescriptor>>,
     keepalive: Option<JoinHandle<()>>,
+    registration: watch::Receiver<Option<bool>>,
 }
 
 impl RendezvousRegistrationGuard {
@@ -305,12 +323,16 @@ impl RendezvousRegistrationGuard {
     ) -> Self {
         let peer_id = descriptor.peer_id.clone();
         let (descriptor_tx, descriptor_rx) = watch::channel(descriptor);
-        let keepalive = (!usable_endpoints(&config).is_empty()).then(|| {
+        let available = config.is_available();
+        let (registration_tx, registration) =
+            watch::channel(if available { None } else { Some(false) });
+        let keepalive = available.then(|| {
             tokio::spawn(run_registration_keepalive(
                 name.clone(),
                 code.clone(),
                 config.clone(),
                 descriptor_rx,
+                registration_tx,
             ))
         });
 
@@ -322,7 +344,13 @@ impl RendezvousRegistrationGuard {
             active: true,
             descriptor_tx: Some(descriptor_tx),
             keepalive,
+            registration,
         }
+    }
+
+    /// None while the first registration is pending, then whether any service accepted it.
+    pub fn registration(&self) -> watch::Receiver<Option<bool>> {
+        self.registration.clone()
     }
 
     pub fn update_descriptor(&self, descriptor: PeerDescriptor) {
@@ -389,36 +417,26 @@ async fn run_registration_keepalive(
     code: HumanCode,
     config: RendezvousConfig,
     mut descriptor_rx: watch::Receiver<PeerDescriptor>,
+    registration: watch::Sender<Option<bool>>,
 ) {
-    let descriptor = descriptor_rx.borrow().clone();
-    if let Err(error) = publish_peer_descriptor(&name, &code, &descriptor, &config).await {
-        tracing::warn!(%error, "rendezvous registration refresh failed");
-    }
-
-    let mut interval = time::interval_at(
-        time::Instant::now() + registration_keepalive_interval(&config),
-        registration_keepalive_interval(&config),
-    );
+    let mut interval = time::interval(registration_keepalive_interval(&config));
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
     loop {
         tokio::select! {
-            _ = interval.tick() => {
-                let descriptor = descriptor_rx.borrow().clone();
-                if let Err(error) = publish_peer_descriptor(&name, &code, &descriptor, &config).await {
-                    tracing::warn!(%error, "rendezvous registration refresh failed");
-                }
-            }
+            _ = interval.tick() => {}
             changed = descriptor_rx.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-                let descriptor = descriptor_rx.borrow_and_update().clone();
-                if let Err(error) = publish_peer_descriptor(&name, &code, &descriptor, &config).await {
-                    tracing::warn!(%error, "rendezvous registration refresh failed");
-                }
+                if changed.is_err() { break; }
             }
         }
+        let descriptor = descriptor_rx.borrow_and_update().clone();
+        let registered = match register_descriptor(&name, &code, &descriptor, &config).await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tracing::warn!(%error, "rendezvous registration refresh failed");
+                false
+            }
+        };
+        registration.send_replace(Some(registered));
     }
 }
 
@@ -968,6 +986,7 @@ mod tests {
             published_unix_ms: 1,
         };
         let updated = PeerDescriptor {
+            direct_endpoints: (1..=12).map(|n| format!("192.168.1.{n}:43117")).collect(),
             public_endpoints: vec![peerline_rendezvous_model::PublicTunnelEndpoint {
                 provider: "cloudflared".into(),
                 url: "https://example.com/transfer".into(),
@@ -995,6 +1014,10 @@ mod tests {
             .unwrap()
             .descriptor;
         assert_eq!(published.public_endpoints, updated.public_endpoints);
+        assert_eq!(
+            published.direct_endpoints,
+            updated.direct_endpoints[..peerline_rendezvous_model::MAX_DIRECT_ENDPOINTS]
+        );
 
         drop(guard);
         server.abort();

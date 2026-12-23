@@ -15,6 +15,11 @@ pub const RENDEZVOUS_DEFAULT_MAX_TTL_SECS: u32 =
 /// This is independent from the transfer protocol version used by direct and
 /// libp2p sessions.
 pub const RENDEZVOUS_DESCRIPTOR_PROTOCOL_VERSION: u16 = 1;
+pub const MAX_DIRECT_ENDPOINTS: usize = 8;
+pub const MAX_LIBP2P_ENDPOINTS: usize = 24;
+pub const MAX_PUBLIC_ENDPOINTS: usize = 8;
+pub const MAX_TOR_ENDPOINTS: usize = 8;
+pub const MAX_I2P_ENDPOINTS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerDescriptor {
@@ -29,6 +34,17 @@ pub struct PeerDescriptor {
     #[serde(default)]
     pub i2p_endpoints: Vec<I2pEndpoint>,
     pub published_unix_ms: u64,
+}
+
+impl PeerDescriptor {
+    /// Preserve the sender's route order while fitting the HTTP service's limits.
+    pub fn limit_http_endpoints(&mut self) {
+        self.direct_endpoints.truncate(MAX_DIRECT_ENDPOINTS);
+        self.libp2p_endpoints.truncate(MAX_LIBP2P_ENDPOINTS);
+        self.public_endpoints.truncate(MAX_PUBLIC_ENDPOINTS);
+        self.tor_endpoints.truncate(MAX_TOR_ENDPOINTS);
+        self.i2p_endpoints.truncate(MAX_I2P_ENDPOINTS);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
