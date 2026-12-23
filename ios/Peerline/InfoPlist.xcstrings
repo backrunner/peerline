@@ -1,0 +1,22 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "NSLocalNetworkUsageDescription": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peerline connects to the devices you choose to send and receive files on your network."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peerline 需要连接你选择的局域网设备，以发送和接收文件。"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

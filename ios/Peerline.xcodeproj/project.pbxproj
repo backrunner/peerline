@@ -1,0 +1,503 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		11E8E528C4E44636B5E489A6 /* PeerlineDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B306B43779A799D695AAE77 /* PeerlineDesign.swift */; };
+		139D1C1F1FD581EAF3595FA4 /* PeerlineApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDDD3C2D3476A7F8084BDC49 /* PeerlineApp.swift */; };
+		17044BB1583D9EFF53E794E8 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 0460EA4697374A3F52AF8CB6 /* Assets.xcassets */; };
+		38C359CA8D4FCEC74D07F43D /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = AA20B2C64EB15EE5509137FC /* Localizable.xcstrings */; };
+		3904F00F0D161B4D63FF39B8 /* InboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3043B7318A4431F60E7963BF /* InboxView.swift */; };
+		49A5AA4F9529633BE6F1F4BE /* TransferTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7E951B92C2D88B9A4792719 /* TransferTests.swift */; };
+		6347E41E7903653403903732 /* TransferViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B9AC4AFFCDC39FAE1800E67 /* TransferViews.swift */; };
+		7F0A048A3FEB8C2985777614 /* FileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64D6AC6BA32E35A860D108EC /* FileStore.swift */; };
+		841CDB51EA1CE3EA295FFB44 /* InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CAC1A50C0E46916515AC9D3C /* InfoPlist.xcstrings */; };
+		A0FE5BC514ABBEA42A84B5BD /* TransferStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6751E892B425158E8DF5CFBB /* TransferStatus.swift */; };
+		C22C030BEF4225E5A3387E70 /* NativeSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF97FD0D8BC654A65121D0BE /* NativeSession.swift */; };
+		C6C8589F1F178B3FEEEE9045 /* TransferModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000B15FB0675549F8BF815E9 /* TransferModel.swift */; };
+		DDA4A89FD4B479316CC54AC2 /* BackgroundTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC10384DCF0D08E0A50F4502 /* BackgroundTransfer.swift */; };
+		F971AE216A19C5C94880A5FC /* PeerlineKit.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = D7B07C7099CACFEA68D362D7 /* PeerlineKit.xcframework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		BF32738127EC93799260CD24 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = EC56DAACE7082CBE291882FE /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 76D6DA761D0860B85628EA63;
+			remoteInfo = Peerline;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		000B15FB0675549F8BF815E9 /* TransferModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferModel.swift; sourceTree = "<group>"; };
+		0460EA4697374A3F52AF8CB6 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		2B9AC4AFFCDC39FAE1800E67 /* TransferViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferViews.swift; sourceTree = "<group>"; };
+		3043B7318A4431F60E7963BF /* InboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxView.swift; sourceTree = "<group>"; };
+		64D6AC6BA32E35A860D108EC /* FileStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileStore.swift; sourceTree = "<group>"; };
+		6751E892B425158E8DF5CFBB /* TransferStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferStatus.swift; sourceTree = "<group>"; };
+		7B306B43779A799D695AAE77 /* PeerlineDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerlineDesign.swift; sourceTree = "<group>"; };
+		87E32D2C51CEC5127E2027AD /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		AA20B2C64EB15EE5509137FC /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+		C8B7C45D54204EB80652D306 /* Peerline.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Peerline.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		CAC1A50C0E46916515AC9D3C /* InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = InfoPlist.xcstrings; sourceTree = "<group>"; };
+		D7B07C7099CACFEA68D362D7 /* PeerlineKit.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = PeerlineKit.xcframework; path = Frameworks/PeerlineKit.xcframework; sourceTree = "<group>"; };
+		D7E951B92C2D88B9A4792719 /* TransferTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferTests.swift; sourceTree = "<group>"; };
+		D8FE630846D5C47F3440AF1D /* PeerlineUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PeerlineUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		DC10384DCF0D08E0A50F4502 /* BackgroundTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundTransfer.swift; sourceTree = "<group>"; };
+		EF97FD0D8BC654A65121D0BE /* NativeSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeSession.swift; sourceTree = "<group>"; };
+		FDDD3C2D3476A7F8084BDC49 /* PeerlineApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerlineApp.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		3652F82B43BE009171464EC8 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F971AE216A19C5C94880A5FC /* PeerlineKit.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		241AB46A1428E808AC99C786 = {
+			isa = PBXGroup;
+			children = (
+				B8A2D58E4BC348A1FE56EED7 /* Peerline */,
+				96C38CD3AC016F4DCDD3D1D6 /* PeerlineUITests */,
+				DF7E59C2464FBE284E6F2A5B /* Frameworks */,
+				2886B274A77D70D790425944 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		2886B274A77D70D790425944 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				C8B7C45D54204EB80652D306 /* Peerline.app */,
+				D8FE630846D5C47F3440AF1D /* PeerlineUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		96C38CD3AC016F4DCDD3D1D6 /* PeerlineUITests */ = {
+			isa = PBXGroup;
+			children = (
+				D7E951B92C2D88B9A4792719 /* TransferTests.swift */,
+			);
+			path = PeerlineUITests;
+			sourceTree = "<group>";
+		};
+		B8A2D58E4BC348A1FE56EED7 /* Peerline */ = {
+			isa = PBXGroup;
+			children = (
+				0460EA4697374A3F52AF8CB6 /* Assets.xcassets */,
+				DC10384DCF0D08E0A50F4502 /* BackgroundTransfer.swift */,
+				64D6AC6BA32E35A860D108EC /* FileStore.swift */,
+				3043B7318A4431F60E7963BF /* InboxView.swift */,
+				87E32D2C51CEC5127E2027AD /* Info.plist */,
+				CAC1A50C0E46916515AC9D3C /* InfoPlist.xcstrings */,
+				AA20B2C64EB15EE5509137FC /* Localizable.xcstrings */,
+				EF97FD0D8BC654A65121D0BE /* NativeSession.swift */,
+				FDDD3C2D3476A7F8084BDC49 /* PeerlineApp.swift */,
+				7B306B43779A799D695AAE77 /* PeerlineDesign.swift */,
+				000B15FB0675549F8BF815E9 /* TransferModel.swift */,
+				6751E892B425158E8DF5CFBB /* TransferStatus.swift */,
+				2B9AC4AFFCDC39FAE1800E67 /* TransferViews.swift */,
+			);
+			path = Peerline;
+			sourceTree = "<group>";
+		};
+		DF7E59C2464FBE284E6F2A5B /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				D7B07C7099CACFEA68D362D7 /* PeerlineKit.xcframework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		76D6DA761D0860B85628EA63 /* Peerline */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 372FE1CB63845E0809760E04 /* Build configuration list for PBXNativeTarget "Peerline" */;
+			buildPhases = (
+				E7447EC0DAF572B09D96FAA3 /* Sources */,
+				1EA2D69C2C42F0DE231D1247 /* Resources */,
+				3652F82B43BE009171464EC8 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Peerline;
+			packageProductDependencies = (
+			);
+			productName = Peerline;
+			productReference = C8B7C45D54204EB80652D306 /* Peerline.app */;
+			productType = "com.apple.product-type.application";
+		};
+		B5FFEC47CE814EAD135D48B6 /* PeerlineUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A2ADDA6C6BA0BDBED0EDE5D9 /* Build configuration list for PBXNativeTarget "PeerlineUITests" */;
+			buildPhases = (
+				F1417FE202F3A1722DC3F53A /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				6CE2EF3179E8CBD84710C996 /* PBXTargetDependency */,
+			);
+			name = PeerlineUITests;
+			packageProductDependencies = (
+			);
+			productName = PeerlineUITests;
+			productReference = D8FE630846D5C47F3440AF1D /* PeerlineUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		EC56DAACE7082CBE291882FE /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					76D6DA761D0860B85628EA63 = {
+						ProvisioningStyle = Automatic;
+					};
+					B5FFEC47CE814EAD135D48B6 = {
+						ProvisioningStyle = Automatic;
+						TestTargetID = 76D6DA761D0860B85628EA63;
+					};
+				};
+			};
+			buildConfigurationList = E154BEE3AD54320CAB26A45F /* Build configuration list for PBXProject "Peerline" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+				"zh-Hans",
+			);
+			mainGroup = 241AB46A1428E808AC99C786;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 2886B274A77D70D790425944 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				76D6DA761D0860B85628EA63 /* Peerline */,
+				B5FFEC47CE814EAD135D48B6 /* PeerlineUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		1EA2D69C2C42F0DE231D1247 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				17044BB1583D9EFF53E794E8 /* Assets.xcassets in Resources */,
+				841CDB51EA1CE3EA295FFB44 /* InfoPlist.xcstrings in Resources */,
+				38C359CA8D4FCEC74D07F43D /* Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		E7447EC0DAF572B09D96FAA3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				DDA4A89FD4B479316CC54AC2 /* BackgroundTransfer.swift in Sources */,
+				7F0A048A3FEB8C2985777614 /* FileStore.swift in Sources */,
+				3904F00F0D161B4D63FF39B8 /* InboxView.swift in Sources */,
+				C22C030BEF4225E5A3387E70 /* NativeSession.swift in Sources */,
+				139D1C1F1FD581EAF3595FA4 /* PeerlineApp.swift in Sources */,
+				11E8E528C4E44636B5E489A6 /* PeerlineDesign.swift in Sources */,
+				C6C8589F1F178B3FEEEE9045 /* TransferModel.swift in Sources */,
+				A0FE5BC514ABBEA42A84B5BD /* TransferStatus.swift in Sources */,
+				6347E41E7903653403903732 /* TransferViews.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F1417FE202F3A1722DC3F53A /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				49A5AA4F9529633BE6F1F4BE /* TransferTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		6CE2EF3179E8CBD84710C996 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 76D6DA761D0860B85628EA63 /* Peerline */;
+			targetProxy = BF32738127EC93799260CD24 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		0A1D868EBECB1492139EE1A8 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.1.1;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		25529473C025BE8E1B19B139 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.peerline.ios.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Peerline;
+			};
+			name = Release;
+		};
+		47FAC1FAFDBF1AEC128265BA /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.1.1;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A83D8BC807F089F466FD59EA /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.peerline.ios.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Peerline;
+			};
+			name = Debug;
+		};
+		F8EF71693EDD312B9E450F27 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				INFOPLIST_FILE = Peerline/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+				);
+				PEERLINE_BUNDLE_ID = dev.peerline.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PEERLINE_BUNDLE_ID)";
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		FDC2ECCF59B56B26534B9462 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				INFOPLIST_FILE = Peerline/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+				);
+				PEERLINE_BUNDLE_ID = dev.peerline.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PEERLINE_BUNDLE_ID)";
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		372FE1CB63845E0809760E04 /* Build configuration list for PBXNativeTarget "Peerline" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				FDC2ECCF59B56B26534B9462 /* Debug */,
+				F8EF71693EDD312B9E450F27 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A2ADDA6C6BA0BDBED0EDE5D9 /* Build configuration list for PBXNativeTarget "PeerlineUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A83D8BC807F089F466FD59EA /* Debug */,
+				25529473C025BE8E1B19B139 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		E154BEE3AD54320CAB26A45F /* Build configuration list for PBXProject "Peerline" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				47FAC1FAFDBF1AEC128265BA /* Debug */,
+				0A1D868EBECB1492139EE1A8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = EC56DAACE7082CBE291882FE /* Project object */;
+}

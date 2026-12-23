@@ -6,3 +6,8 @@ node_modules/
 .tgz
 .DS_Store
 .secrets/
+ios/Frameworks/
+ios/build/
+ios/tests/__pycache__/
+xcuserdata/
+*.xcuserstate
