@@ -1,84 +1,58 @@
-use ratatui::{
-    style::{Color, Modifier, Style},
-    text::Span,
-};
+use std::time::Duration;
 
-pub(super) fn label_span(label: &str) -> Span<'static> {
-    Span::styled(
-        format!("{label:<8}"),
-        Style::default()
-            .fg(Color::Gray)
-            .add_modifier(Modifier::BOLD),
-    )
-}
-
-pub(super) fn field_width(content_width: usize, preferred: usize) -> usize {
-    preferred.min(content_width.saturating_div(2).max(8))
-}
-
-pub(super) fn format_progress(done: u64, total: u64) -> String {
+pub(super) fn percent(done: u64, total: u64) -> u64 {
+    // Show 100% only after the last byte, even for a very large archive.
     if total == 0 {
-        return "0%".to_string();
+        return 0;
     }
-
-    let ratio = (done as f64 / total as f64).clamp(0.0, 1.0);
-    format!(
-        "{:.0}% {} / {}",
-        ratio * 100.0,
-        format_bytes(done),
-        format_bytes(total)
-    )
+    (u128::from(done.min(total)) * 100 / u128::from(total)) as u64
 }
 
 pub(super) fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     let mut value = bytes as f64;
     let mut unit = 0usize;
     while value >= 1024.0 && unit + 1 < UNITS.len() {
         value /= 1024.0;
         unit += 1;
     }
-
     if unit == 0 {
-        format!("{} {}", bytes, UNITS[unit])
+        format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
 }
 
-pub(super) fn truncate_middle(value: &str, max_chars: usize) -> String {
-    let chars = value.chars().count();
-    if chars <= max_chars {
-        return value.to_string();
+pub(super) fn file_count(count: usize) -> String {
+    if count == 1 {
+        "1 file".into()
+    } else {
+        format!("{count} files")
     }
-    if max_chars <= 3 {
-        return value.chars().take(max_chars).collect();
-    }
-
-    let keep = max_chars - 3;
-    let head = keep / 2;
-    let tail = keep - head;
-    let start = value.chars().take(head).collect::<String>();
-    let end = value
-        .chars()
-        .rev()
-        .take(tail)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect::<String>();
-    format!("{start}...{end}")
 }
 
-pub(super) fn truncate_end(value: &str, max_chars: usize) -> String {
-    let chars = value.chars().count();
-    if chars <= max_chars {
-        return value.to_string();
+pub(super) fn clock(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+    } else {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
     }
-    if max_chars <= 3 {
-        return value.chars().take(max_chars).collect();
+}
+
+pub(super) fn estimated_rate(
+    elapsed: Duration,
+    offset: u64,
+    done: u64,
+    total: u64,
+) -> Option<(String, String)> {
+    if elapsed < Duration::from_millis(500) || done <= offset || done >= total {
+        return None;
     }
-    let mut truncated = value.chars().take(max_chars - 3).collect::<String>();
-    truncated.push_str("...");
-    truncated
+    let speed = (done - offset) as f64 / elapsed.as_secs_f64();
+    let seconds = ((total - done) as f64 / speed).ceil() as u64;
+    Some((
+        format!("{}/s", format_bytes(speed as u64)),
+        format!("ETA {}", clock(Duration::from_secs(seconds))),
+    ))
 }

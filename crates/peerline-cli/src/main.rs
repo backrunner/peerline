@@ -266,34 +266,38 @@ async fn recv(args: RecvArgs) -> anyhow::Result<()> {
     let (listener, actual_bind) = bind_direct_listener(bind).await?;
     let destination = std::env::current_dir()?;
 
-    println!("peerline recv");
-    println!("name: {name}");
-    println!("code: {code}");
+    let interactive =
+        !args.no_tui && std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+    let routes = recv_route_status(
+        &discovery,
+        tunnel_provider,
+        discovery.enable_tor,
+        discovery.enable_i2p,
+    );
+    let idle = idle_timeout
+        .map(format_duration)
+        .unwrap_or_else(|| "disabled".into());
+    if !interactive {
+        println!("peerline recv");
+        println!("name: {name}");
+        println!("code: {code}");
+    }
     if args.copy_code {
         clipboard::copy_code(&code).await?;
     }
-    println!("direct: {actual_bind}");
-    println!(
-        "waiting for transfers over {}...",
-        recv_route_status(
-            &discovery,
-            tunnel_provider,
-            discovery.enable_tor,
-            discovery.enable_i2p,
-        )
-    );
-    match idle_timeout {
-        Some(timeout) => println!(
-            "idle timeout: {} (change with --idle-timeout-minutes)",
-            format_duration(timeout)
-        ),
-        None => println!("idle timeout: disabled"),
+    if !interactive {
+        println!("direct: {actual_bind}");
+        println!("waiting for transfers over {routes}...");
+        match idle_timeout {
+            Some(_) => println!("idle timeout: {idle} (change with --idle-timeout-minutes)"),
+            None => println!("idle timeout: disabled"),
+        }
+        std::io::stdout().flush()?;
     }
-    std::io::stdout().flush()?;
 
     let (network_events, network_event_rx) = mpsc::unbounded_channel();
     let (activity_tx, mut activity_rx) = mpsc::unbounded_channel();
-    let (tui_sender, tui_task, mut quit_rx) = if !args.no_tui && std::io::stdout().is_terminal() {
+    let (tui_sender, tui_task, mut quit_rx) = if interactive {
         let (sender, receiver) = mpsc::unbounded_channel();
         register_activity_log_sender(&sender);
         let (quit_tx, quit_rx) = watch::channel(false);
@@ -301,19 +305,15 @@ async fn recv(args: RecvArgs) -> anyhow::Result<()> {
             name: name.clone(),
             code: code.clone(),
             bind: actual_bind.to_string(),
-            route_status: recv_route_status(
-                &discovery,
-                tunnel_provider,
-                discovery.enable_tor,
-                discovery.enable_i2p,
-            ),
+            route_status: routes,
             stage: peerline_core::TransferStage::Discovering,
             progress: None,
         };
-        let task = spawn_terminal_ui(peerline_tui::render_once_with_quit(
+        let task = spawn_terminal_ui(peerline_tui::render_receiver_in(
             view,
             receiver,
             Some(quit_tx),
+            destination.clone(),
         ));
         (Some(sender), Some(task), Some(quit_rx))
     } else {
@@ -321,6 +321,23 @@ async fn recv(args: RecvArgs) -> anyhow::Result<()> {
     };
     let event_fanout = spawn_event_fanout(network_event_rx, tui_sender, activity_tx);
     let events = Some(network_events.clone());
+    // While the alternate screen is active, stdout would corrupt the dashboard.
+    let announce = |message: String| {
+        if interactive {
+            let _ = network_events.send(PeerlineEvent::Message(message));
+        } else {
+            println!("{message}");
+        }
+    };
+    if interactive {
+        announce(format!(
+            "Saving to {} · Idle timeout {idle}",
+            destination.display()
+        ));
+        if args.copy_code {
+            announce("Pairing code copied for 30 seconds".into());
+        }
+    }
     if code.is_low_entropy() {
         tracing::warn!("code entropy looks low; generated codes are safer on public networks");
     }
@@ -341,12 +358,12 @@ async fn recv(args: RecvArgs) -> anyhow::Result<()> {
         .map(|tunnel| vec![tunnel.endpoint.clone()])
         .unwrap_or_default();
     if let Some(tunnel) = public_tunnel.as_ref() {
-        println!(
+        announce(format!(
             "public tunnel: {} {} (local {})",
             tunnel.provider.label(),
             tunnel.endpoint.url,
             tunnel.local_addr
-        );
+        ));
     }
     let tor_onion = if discovery.enable_tor {
         match wait_with_quit(start_tor_onion(), &mut quit_rx).await {
@@ -361,8 +378,7 @@ async fn recv(args: RecvArgs) -> anyhow::Result<()> {
             }
             Err(error) => {
                 let message = format!("Tor onion unavailable: {error}; continuing without Tor");
-                println!("{message}");
-                let _ = network_events.send(PeerlineEvent::Message(message));
+                announce(message);
                 None
             }
         }
@@ -374,7 +390,10 @@ async fn recv(args: RecvArgs) -> anyhow::Result<()> {
         .map(|tor| vec![tor.endpoint.clone()])
         .unwrap_or_default();
     if let Some(tor) = tor_onion.as_ref() {
-        println!("tor onion: {} (local {})", tor.endpoint.url, tor.local_addr);
+        announce(format!(
+            "tor onion: {} (local {})",
+            tor.endpoint.url, tor.local_addr
+        ));
     }
     let i2p = if discovery.enable_i2p {
         match wait_with_quit(i2p::start_i2p(discovery.i2p_sam), &mut quit_rx).await {
@@ -385,8 +404,7 @@ async fn recv(args: RecvArgs) -> anyhow::Result<()> {
             }
             Err(error) => {
                 let message = format!("I2P unavailable: {error}; continuing without I2P");
-                println!("{message}");
-                let _ = network_events.send(PeerlineEvent::Message(message));
+                announce(message);
                 None
             }
         }
@@ -398,10 +416,10 @@ async fn recv(args: RecvArgs) -> anyhow::Result<()> {
         .map(|i2p| vec![i2p.endpoint.clone()])
         .unwrap_or_default();
     if let Some(i2p) = i2p.as_ref() {
-        println!(
+        announce(format!(
             "i2p: {} via SAM {} (local {})",
             i2p.endpoint.url, discovery.i2p_sam, i2p.local_addr
-        );
+        ));
     }
 
     let mut transfers = 0usize;
@@ -507,7 +525,13 @@ async fn recv(args: RecvArgs) -> anyhow::Result<()> {
                 transfers += 1;
                 files += received.files;
                 bytes += received.bytes;
-                if tui_task.is_none() {
+                if interactive {
+                    announce(format!(
+                        "Saved {} bytes to {}",
+                        received.bytes,
+                        destination.display()
+                    ));
+                } else {
                     println!(
                         "received {} file(s), {} bytes from {}",
                         received.files, received.bytes, received.peer
@@ -606,6 +630,7 @@ async fn send_direct_mode(args: SendArgs, target: DirectTarget) -> anyhow::Resul
         },
         true,
     );
+    announce_selection(&ui.events, &paths);
     let compression = args.compression.into();
     let mut round = 1usize;
 
@@ -649,7 +674,7 @@ async fn send_direct_mode(args: SendArgs, target: DirectTarget) -> anyhow::Resul
             Err(error) => {
                 if let Some(sender) = ui.events.as_ref() {
                     let _ = sender.send(PeerlineEvent::StageChanged(TransferStage::Failed(
-                        format!("send failed: {error}; press r to retry or q to quit"),
+                        error.to_string(),
                     )));
                 } else {
                     return Err(error);
@@ -685,6 +710,7 @@ async fn send_named_mode(args: SendArgs) -> anyhow::Result<()> {
         send_route_status(&discovery),
         true,
     );
+    announce_selection(&ui.events, &paths);
     if ui.events.is_none() {
         println!(
             "discovering {name} through {}",
@@ -741,7 +767,7 @@ async fn send_named_mode(args: SendArgs) -> anyhow::Result<()> {
             Err(error) => {
                 if let Some(sender) = ui.events.as_ref() {
                     let _ = sender.send(PeerlineEvent::StageChanged(TransferStage::Failed(
-                        format!("send failed: {error}; press r to retry or q to quit"),
+                        error.to_string(),
                     )));
                 } else {
                     return Err(error);
@@ -1131,6 +1157,20 @@ async fn send_candidate(
             )
             .await
         }
+    }
+}
+
+fn announce_selection(events: &Option<mpsc::UnboundedSender<PeerlineEvent>>, paths: &[PathBuf]) {
+    if let (Some(sender), Some((first, rest))) = (events, paths.split_first()) {
+        let more = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(" and {} more", rest.len())
+        };
+        let _ = sender.send(PeerlineEvent::Message(format!(
+            "Selected {}{more}",
+            first.display()
+        )));
     }
 }
 

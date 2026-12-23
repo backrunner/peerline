@@ -195,7 +195,7 @@ pub(super) fn spawn_send_tui(
     route_status: String,
     retry_enabled: bool,
 ) -> SendUi {
-    if !std::io::stdout().is_terminal() {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return SendUi {
             events: None,
             task: None,

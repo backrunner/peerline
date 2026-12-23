@@ -1,12 +1,14 @@
 use super::{
-    Dashboard,
+    Action, Dashboard,
+    format::{estimated_rate, percent},
     logs::{LogEntry, LogKind, log_source_label, render_log_lines},
 };
 use crate::{RecvView, SendView};
+use crossterm::event::{KeyCode, KeyEventKind};
 use peerline_core::{
     ConnectionRoute, HumanCode, HumanName, PeerlineEvent, TransferId, TransferStage,
 };
-use ratatui::{layout::Rect, text::Line};
+use ratatui::{Terminal, backend::TestBackend, layout::Rect, text::Line};
 use std::time::Duration;
 
 fn recv_dashboard() -> Dashboard {
@@ -45,24 +47,193 @@ fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
     crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
 }
 
+fn screen(dashboard: &Dashboard, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| dashboard.draw(frame)).unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(width as usize)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
-fn header_summary_does_not_repeat_the_block_title() {
-    let dashboard = recv_dashboard();
-
-    let summary = line_text(dashboard.summary_line(80));
-
-    assert!(!summary.contains("Peerline receive"));
-    assert_eq!(summary, "transfers 0 | active 0 | done 0 | failed 0");
+fn pairing_info_survives_background_discovery_and_code_can_be_concealed() {
+    let mut dashboard = recv_dashboard();
+    dashboard.apply_event(PeerlineEvent::StageChanged(TransferStage::Connecting(
+        ConnectionRoute::Libp2pQuic,
+    )));
+    dashboard.location = Some("/tmp/inbox".into());
+    let full = screen(&dashboard, 80, 24);
+    assert!(full.contains("Save to   /tmp/inbox"));
+    assert_eq!(full.matches("PEERLINE").count(), 1);
+    assert!(full.contains("Waiting for sender"));
+    assert!(full.contains("peerline send river-mango-42 rose-lime-iris-jade-1234 ./file.txt"));
+    assert!(full.contains("127.0.0.1:43117"));
+    dashboard.handle_key(key(KeyCode::Char('c')), Rect::new(0, 0, 80, 24));
+    let hidden = screen(&dashboard, 80, 24);
+    assert!(!hidden.contains("rose-lime"));
+    assert!(hidden.contains("Show code"));
 }
 
 #[test]
 fn pairing_code_is_rendered_without_middle_truncation() {
     let dashboard = recv_dashboard();
+    let narrow = screen(&dashboard, 20, 12);
+    assert!(
+        narrow
+            .split_whitespace()
+            .collect::<String>()
+            .contains("rose-lime-iris-jade-1234"),
+        "{narrow}"
+    );
+    assert!(narrow.contains("q Quit"));
+    assert!(screen(&dashboard, 40, 12).contains("rose-lime-iris-jade-1234"));
+}
 
-    let code = line_text(dashboard.code_line(20));
+#[test]
+fn failure_offers_one_retry_without_echoing_the_code_or_quitting_from_help() {
+    let mut dashboard = send_dashboard();
+    let area = Rect::new(0, 0, 44, 13);
+    dashboard.apply_event(PeerlineEvent::StageChanged(TransferStage::Failed(
+        "Connection refused".into(),
+    )));
+    let failed = screen(&dashboard, 44, 13);
+    for label in ["Connection refused", "r Retry", "q Quit", "? Help"] {
+        assert!(failed.contains(label), "{failed}");
+    }
+    assert!(!failed.contains("rose-lime"));
+    assert!(!failed.contains("waiting for the first peer"));
+    dashboard.handle_key(key(KeyCode::Char('?')), area);
+    assert!(screen(&dashboard, 44, 13).contains("Esc close"));
+    assert_eq!(
+        dashboard.handle_key(key(KeyCode::Char('r')), area),
+        Action::Ignore
+    );
+    assert_eq!(
+        dashboard.handle_key(key(KeyCode::Esc), area),
+        Action::Redraw
+    );
+    assert!(!dashboard.help);
+    let mut released = key(KeyCode::Char('r'));
+    released.kind = KeyEventKind::Release;
+    assert_eq!(dashboard.handle_key(released, area), Action::Ignore);
+    assert_eq!(
+        dashboard.handle_key(key(KeyCode::Char('r')), area),
+        Action::Retry
+    );
+    assert_eq!(
+        dashboard.handle_key(key(KeyCode::Char('r')), area),
+        Action::Ignore
+    );
+    assert!(!screen(&dashboard, 44, 13).contains("r Retry"));
+    assert_eq!(dashboard.handle_key(key(KeyCode::Esc), area), Action::Quit);
+}
 
-    assert!(code.contains("rose-lime-iris-jade-1234"));
-    assert!(!code.contains("..."));
+#[test]
+fn progress_uses_archive_bytes_and_excludes_resumed_work_from_speed() {
+    assert_eq!(percent(u64::MAX - 1, u64::MAX), 99);
+    assert_eq!(percent(0, 0), 0);
+    assert_eq!(percent(110, 100), 100);
+    assert_eq!(
+        estimated_rate(Duration::from_secs(2), 2048, 4096, 8192),
+        Some(("1.0 KiB/s".into(), "ETA 00:04".into()))
+    );
+    assert_eq!(estimated_rate(Duration::ZERO, 0, 99, 100), None);
+    let mut dashboard = recv_dashboard();
+    let id = TransferId::random();
+    dashboard.apply_event(PeerlineEvent::TransferStarted {
+        id,
+        peer: "laptop".into(),
+        files: 2,
+        bytes: 8192,
+        resume_offset: 2048,
+    });
+    dashboard.apply_event(PeerlineEvent::StageChanged(
+        TransferStage::ReceivingManifest,
+    ));
+    dashboard.transfers[0].started_at -= Duration::from_secs(2);
+    dashboard.apply_event(PeerlineEvent::Progress {
+        id,
+        bytes_done: 4096,
+        bytes_total: 8192,
+    });
+    let frame = screen(&dashboard, 80, 24);
+    for label in [
+        "Receiving",
+        "50%",
+        "Resumed at 2.0 KiB",
+        "4.0 KiB / 8.0 KiB",
+        "/s",
+        "ETA",
+    ] {
+        assert!(frame.contains(label), "{frame}");
+    }
+    dashboard.apply_event(PeerlineEvent::StageChanged(TransferStage::Complete));
+    dashboard.apply_event(PeerlineEvent::StageChanged(TransferStage::Discovering));
+    assert!(dashboard.progress.is_none());
+    assert!(screen(&dashboard, 80, 24).contains("Received 2 files"));
+}
+
+#[test]
+fn history_tracks_reused_ids_and_scrolls_independently_from_activity() {
+    let mut dashboard = send_dashboard();
+    let area = Rect::new(0, 0, 80, 16);
+    for n in 0..16 {
+        let id = TransferId::random();
+        for peer in [format!("old-{n}"), format!("new-{n}")] {
+            dashboard.apply_event(PeerlineEvent::TransferStarted {
+                id,
+                peer,
+                files: 2,
+                bytes: 100,
+                resume_offset: 0,
+            });
+        }
+        dashboard.apply_event(PeerlineEvent::StageChanged(TransferStage::Transferring));
+        dashboard.apply_event(PeerlineEvent::StageChanged(TransferStage::Complete));
+    }
+    assert_eq!(dashboard.transfers.len(), 16);
+    dashboard.handle_key(key(KeyCode::Home), area);
+    dashboard.handle_key(key(KeyCode::Tab), area);
+    let history = screen(&dashboard, 80, 16);
+    assert!(history.contains("16 done"));
+    assert!(history.contains("new-15"));
+    dashboard.handle_key(key(KeyCode::End), area);
+    assert!(screen(&dashboard, 80, 16).contains("new-0"));
+    dashboard.handle_key(key(KeyCode::Tab), area);
+    assert_eq!(dashboard.log_scroll_top, Some(0));
+}
+
+#[test]
+fn verbose_toggle_preserves_warnings_and_wraps_unicode_in_terminal_cells() {
+    let mut dashboard = recv_dashboard();
+    let area = Rect::new(0, 0, 60, 24);
+    dashboard.push_log(LogKind::Trace, "network detail", None);
+    dashboard.push_log(LogKind::Warn, "网络不可用", None);
+    let frame = screen(&dashboard, 60, 24);
+    assert!(!frame.contains("network detail"));
+    assert!(frame.contains("warn"));
+    dashboard.handle_key(key(KeyCode::Char('v')), area);
+    assert!(screen(&dashboard, 60, 24).contains("network detail"));
+    for width in 1..100 {
+        let entry = LogEntry {
+            elapsed: Duration::from_secs(28880),
+            kind: LogKind::Warn,
+            source: Some("网络".into()),
+            text: "正在接收 测试e\u{301} /路径/文件夹/文件.zip".into(),
+            repeat_count: 2,
+        };
+        assert!(
+            render_log_lines(&entry, width, true)
+                .iter()
+                .all(|row| row.width() <= width),
+            "{width}"
+        );
+    }
 }
 
 #[test]
@@ -159,7 +330,7 @@ fn activity_log_lines_wrap_to_the_available_width() {
         repeat_count: 1,
     };
 
-    let lines = render_log_lines(&entry, 32);
+    let lines = render_log_lines(&entry, 32, true);
 
     assert!(lines.len() > 2);
     assert!(lines.iter().all(|line| line.width() <= 32));
@@ -175,7 +346,7 @@ fn activity_log_prefix_degrades_for_tiny_widths() {
         repeat_count: 1,
     };
 
-    let lines = render_log_lines(&entry, 8);
+    let lines = render_log_lines(&entry, 8, true);
 
     assert!(lines.len() > 1);
     assert!(lines.iter().all(|line| line.width() <= 8));
@@ -204,12 +375,12 @@ fn activity_log_prefix_never_invents_ellipses() {
         repeat_count: 1,
     };
 
-    let narrow = render_log_lines(&entry, 48)
+    let narrow = render_log_lines(&entry, 48, true)
         .into_iter()
         .map(line_text)
         .collect::<Vec<_>>()
         .join("\n");
-    let wide = render_log_lines(&entry, 96)
+    let wide = render_log_lines(&entry, 96, true)
         .into_iter()
         .map(line_text)
         .collect::<Vec<_>>()
@@ -340,4 +511,51 @@ fn q_and_escape_are_quit_keys() {
         crossterm::event::KeyCode::Char('x'),
         crossterm::event::KeyModifiers::NONE,
     )));
+}
+
+#[test]
+fn compact_activity_keeps_the_message_and_can_expand_to_show_every_field() {
+    let mut dashboard = recv_dashboard();
+    let text = format!("Registration failed namespace={}", "a".repeat(64));
+    dashboard.push_log(LogKind::Warn, text.clone(), Some("peerline_net".into()));
+    let short = screen(&dashboard, 40, 12);
+    assert!(short.contains("warn   Registration failed"), "{short}");
+    let full = Rect::new(0, 0, 100, 30);
+    dashboard.handle_key(key(KeyCode::Char('v')), full);
+    assert!(screen(&dashboard, 100, 30).contains(&"a".repeat(64)));
+}
+
+#[test]
+fn reaching_all_bytes_still_requires_confirmation() {
+    let mut dashboard = send_dashboard();
+    dashboard.stage = TransferStage::Transferring;
+    dashboard.progress = Some((200, 200));
+    let full = screen(&dashboard, 80, 24);
+    assert!(full.contains("Awaiting confirmation"));
+    assert!(full.contains("100%"));
+    assert!(!full.contains("Complete"));
+}
+
+#[test]
+fn very_small_frames_and_maximum_length_identity_do_not_overflow() {
+    let mut dashboard = recv_dashboard();
+    let code = "a".repeat(96);
+    if let super::DashboardKind::Recv {
+        name,
+        code: current,
+        ..
+    } = &mut dashboard.kind
+    {
+        *current = code.clone();
+        *name = "b".repeat(64);
+    }
+    for (width, height) in [(1, 1), (10, 4), (24, 8), (36, 12), (80, 24), (150, 50)] {
+        dashboard.help = false;
+        let shown = screen(&dashboard, width, height);
+        if height >= 24 {
+            assert!(shown.replace(['│', ' ', '\n'], "").contains(&code));
+        }
+        dashboard.help = true;
+        screen(&dashboard, width, height);
+    }
 }

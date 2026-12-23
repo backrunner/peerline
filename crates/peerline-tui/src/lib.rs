@@ -1,10 +1,10 @@
 use peerline_core::{
     ConnectionRoute, HumanCode, HumanName, PeerlineEvent, PeerlineLogLevel, TransferStage,
 };
-use ratatui::style::{Color, Modifier, Style};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 mod dashboard;
+pub mod ui;
 
 #[derive(Clone, Debug)]
 pub struct RecvView {
@@ -113,7 +113,23 @@ pub async fn render_once_with_quit(
     events: UnboundedReceiver<PeerlineEvent>,
     quit_signal: Option<tokio::sync::watch::Sender<bool>>,
 ) -> anyhow::Result<()> {
-    dashboard::run_recv(view, events, quit_signal).await
+    dashboard::run_recv(view, events, quit_signal, None).await
+}
+
+/// Show the actual extraction directory throughout the receive session.
+pub async fn render_receiver_in(
+    view: RecvView,
+    events: UnboundedReceiver<PeerlineEvent>,
+    quit_signal: Option<tokio::sync::watch::Sender<bool>>,
+    destination: std::path::PathBuf,
+) -> anyhow::Result<()> {
+    dashboard::run_recv(
+        view,
+        events,
+        quit_signal,
+        Some(destination.display().to_string()),
+    )
+    .await
 }
 
 pub async fn render_send_once(
@@ -197,23 +213,6 @@ fn stage_label(stage: &TransferStage) -> String {
         TransferStage::Verifying => "verifying".into(),
         TransferStage::Complete => "complete".into(),
         TransferStage::Failed(error) => format!("failed: {error}"),
-    }
-}
-
-fn stage_style(stage: &TransferStage) -> Style {
-    match stage {
-        TransferStage::Complete => Style::default()
-            .fg(Color::Green)
-            .add_modifier(Modifier::BOLD),
-        TransferStage::Failed(_) => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        TransferStage::Authenticating | TransferStage::Verifying => {
-            Style::default().fg(Color::Yellow)
-        }
-        TransferStage::Transferring => Style::default().fg(Color::Green),
-        TransferStage::Discovering => Style::default().fg(Color::Blue),
-        TransferStage::Connecting(_) | TransferStage::ReceivingManifest => {
-            Style::default().fg(Color::Cyan)
-        }
     }
 }
 
