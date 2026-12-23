@@ -37,8 +37,7 @@ pub(crate) use endpoints::direct_endpoints_with_extra;
 pub use endpoints::rank_candidates;
 pub use rendezvous_protocol::Libp2pRendezvousPeer;
 
-const FALLBACK_ROUTE_DISCOVERY_GRACE: Duration = Duration::from_secs(2);
-const INITIAL_PKARR_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const FALLBACK_ROUTE_DISCOVERY_GRACE: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RouteKind {
@@ -362,6 +361,202 @@ pub async fn discover_direct_endpoints(
     )
 }
 
+pub struct CandidateStream {
+    rx: tokio::sync::mpsc::UnboundedReceiver<Vec<Candidate>>,
+    join: JoinHandle<()>,
+}
+
+impl CandidateStream {
+    pub async fn next_batch(&mut self) -> Option<Vec<Candidate>> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for CandidateStream {
+    fn drop(&mut self) {
+        self.join.abort();
+    }
+}
+
+/// Stream discovered route candidates incrementally with zero upfront grace barrier:
+/// HTTP rendezvous, pkarr/mainline, mDNS, Kademlia, and libp2p rendezvous all start at `t = 0`,
+/// and newly discovered candidates are pushed immediately so Happy Eyeballs dialing can start
+/// on the first available route while fallback routes continue arriving in the background.
+pub fn discover_peer_candidates_stream(
+    name: HumanName,
+    code: HumanCode,
+    config: DiscoveryConfig,
+) -> CandidateStream {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let join = tokio::spawn(async move {
+        let local_networks = LocalDirectNetworks::current();
+        let _ =
+            run_streaming_candidate_discovery(&name, &code, config, local_networks.as_ref(), tx)
+                .await;
+    });
+    CandidateStream { rx, join }
+}
+
+async fn run_streaming_candidate_discovery(
+    name: &HumanName,
+    code: &HumanCode,
+    config: DiscoveryConfig,
+    local_networks: Option<&LocalDirectNetworks>,
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<Candidate>>,
+) -> anyhow::Result<()> {
+    let name_code = NameCode::new(name.clone(), code.clone());
+    let lookup_key = name_code.lookup_key();
+    let descriptor_key = descriptor_record_key(&lookup_key);
+    let provider_key = provider_record_key(&lookup_key);
+    let rendezvous_namespace = rendezvous_protocol::receiver_namespace(&lookup_key)?;
+    let pkarr_lookup_key = lookup_key.clone();
+    let pkarr_timeout = config.lookup_timeout;
+    let mut snapshot = DiscoverySnapshot::new();
+    let mut emitted: Vec<Candidate> = Vec::new();
+
+    let emit_new = |snapshot: &DiscoverySnapshot, emitted: &mut Vec<Candidate>| -> bool {
+        let current = snapshot.candidates(local_networks, &config);
+        let mut fresh = Vec::new();
+        for candidate in current {
+            if !emitted.contains(&candidate) {
+                emitted.push(candidate.clone());
+                fresh.push(candidate);
+            }
+        }
+        if !fresh.is_empty() {
+            return tx.send(fresh).is_err();
+        }
+        false
+    };
+
+    let rendezvous_name = name.clone();
+    let rendezvous_code = code.clone();
+    let rendezvous_config = config.rendezvous.clone();
+    let rendezvous_timeout = config.lookup_timeout;
+    let mut rendezvous_lookup = tokio::spawn(async move {
+        let deadline = time::Instant::now() + rendezvous_timeout;
+        let mut backoff = Duration::from_millis(500);
+        loop {
+            match rendezvous::discover_peer_descriptors(
+                &rendezvous_name,
+                &rendezvous_code,
+                &rendezvous_config,
+            )
+            .await
+            {
+                Ok(descriptors) if !descriptors.is_empty() => return Ok(descriptors),
+                Ok(_) if !rendezvous_config.is_available() => return Ok(Vec::new()),
+                Ok(_) => {}
+                Err(err) => tracing::debug!(%err, "rendezvous discovery attempt failed"),
+            }
+            let now = time::Instant::now();
+            if now >= deadline {
+                return Ok::<Vec<PeerDescriptor>, anyhow::Error>(Vec::new());
+            }
+            time::sleep(backoff.min(deadline - now)).await;
+            backoff = (backoff * 2).min(Duration::from_secs(2));
+        }
+    });
+    let mut pkarr_lookup = tokio::spawn(async move {
+        pkarr::resolve_peer_descriptor(&pkarr_lookup_key, pkarr_timeout).await
+    });
+    let mut rendezvous_done = false;
+    let mut pkarr_done = false;
+
+    let mut swarm = build_discovery_swarm(false, config.enable_mdns, config.enable_upnp)?;
+    apply_bootstrap(&mut swarm, &config);
+    rendezvous_protocol::dial_configured_rendezvous(&mut swarm, &config.libp2p_rendezvous_peers);
+    swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse()?)?;
+
+    let mut query_interval = time::interval(Duration::from_millis(600));
+    let mut rendezvous_query_interval = time::interval(Duration::from_secs(2));
+    let deadline = time::sleep(config.lookup_timeout);
+    tokio::pin!(deadline);
+    let mut queried_after_first_peer = false;
+
+    loop {
+        tokio::select! {
+            _ = tx.closed() => break,
+            _ = &mut deadline => break,
+            result = &mut rendezvous_lookup, if !rendezvous_done => {
+                rendezvous_done = true;
+                if let Ok(Ok(descriptors)) = result {
+                    if !descriptors.is_empty() {
+                        tracing::info!(
+                            count = descriptors.len(),
+                            "rendezvous discovery returned descriptors"
+                        );
+                    }
+                    for descriptor in descriptors {
+                        snapshot.insert_descriptor(descriptor);
+                    }
+                    if emit_new(&snapshot, &mut emitted) {
+                        break;
+                    }
+                }
+            }
+            result = &mut pkarr_lookup, if !pkarr_done => {
+                pkarr_done = true;
+                if let Ok(Ok(Some(descriptor))) = result {
+                    tracing::info!("pkarr discovery returned descriptor");
+                    snapshot.insert_descriptor(descriptor);
+                    if emit_new(&snapshot, &mut emitted) {
+                        break;
+                    }
+                }
+            }
+            _ = query_interval.tick() => {
+                let _ = swarm.behaviour_mut().kad.get_providers(provider_key.clone());
+                let _ = swarm.behaviour_mut().kad.get_record(descriptor_key.clone());
+            }
+            _ = rendezvous_query_interval.tick(), if !config.libp2p_rendezvous_peers.is_empty() => {
+                discover_configured_libp2p_rendezvous(
+                    &mut swarm,
+                    &config.libp2p_rendezvous_peers,
+                    rendezvous_namespace.clone(),
+                );
+            }
+            event = swarm.select_next_some() => {
+                if let libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, .. } = &event {
+                    if !queried_after_first_peer {
+                        queried_after_first_peer = true;
+                        let _ = swarm.behaviour_mut().kad.get_providers(provider_key.clone());
+                        let _ = swarm.behaviour_mut().kad.get_record(descriptor_key.clone());
+                    }
+                    if config
+                        .libp2p_rendezvous_peers
+                        .iter()
+                        .any(|peer| peer.peer_id == *peer_id)
+                    {
+                        discover_configured_libp2p_rendezvous(
+                            &mut swarm,
+                            &config.libp2p_rendezvous_peers,
+                            rendezvous_namespace.clone(),
+                        );
+                    }
+                }
+                handle_discovery_swarm_event(
+                    &mut swarm,
+                    &mut snapshot,
+                    event,
+                    config.allow_loopback_endpoints,
+                );
+                if emit_new(&snapshot, &mut emitted) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if !rendezvous_done {
+        rendezvous_lookup.abort();
+    }
+    if !pkarr_done {
+        pkarr_lookup.abort();
+    }
+    Ok(())
+}
+
 pub async fn discover_peer_candidates(
     name: &HumanName,
     code: &HumanCode,
@@ -405,34 +600,37 @@ async fn discover_peer_descriptors(
     let pkarr_lookup_key = lookup_key.clone();
     let pkarr_timeout = config.lookup_timeout;
     let mut snapshot = DiscoverySnapshot::new();
-    let initial_pkarr_timeout = config.lookup_timeout.min(INITIAL_PKARR_PROBE_TIMEOUT);
-    match pkarr::resolve_peer_descriptor(&lookup_key, initial_pkarr_timeout).await {
-        Ok(Some(descriptor)) => {
-            tracing::info!("initial pkarr probe returned descriptor");
-            snapshot.insert_descriptor(descriptor);
-        }
-        Ok(None) => {
-            tracing::debug!("initial pkarr probe returned no descriptor");
-        }
-        Err(error) => {
-            tracing::debug!(%error, "initial pkarr probe failed");
-        }
-    }
     let rendezvous_name = name.clone();
     let rendezvous_code = code.clone();
     let rendezvous_config = config.rendezvous.clone();
-    let rendezvous_lookup = async move {
-        rendezvous::discover_peer_descriptors(
-            &rendezvous_name,
-            &rendezvous_code,
-            &rendezvous_config,
-        )
-        .await
-    };
+    let rendezvous_timeout = config.lookup_timeout;
+    let mut rendezvous_lookup = tokio::spawn(async move {
+        let deadline = time::Instant::now() + rendezvous_timeout;
+        let mut backoff = Duration::from_millis(500);
+        loop {
+            match rendezvous::discover_peer_descriptors(
+                &rendezvous_name,
+                &rendezvous_code,
+                &rendezvous_config,
+            )
+            .await
+            {
+                Ok(descriptors) if !descriptors.is_empty() => return Ok(descriptors),
+                Ok(_) if !rendezvous_config.is_available() => return Ok(Vec::new()),
+                Ok(_) => {}
+                Err(err) => tracing::debug!(%err, "rendezvous discovery attempt failed"),
+            }
+            let now = time::Instant::now();
+            if now >= deadline {
+                return Ok::<Vec<PeerDescriptor>, anyhow::Error>(Vec::new());
+            }
+            time::sleep(backoff.min(deadline - now)).await;
+            backoff = (backoff * 2).min(Duration::from_secs(2));
+        }
+    });
     let mut pkarr_lookup = tokio::spawn(async move {
         pkarr::resolve_peer_descriptor(&pkarr_lookup_key, pkarr_timeout).await
     });
-    tokio::pin!(rendezvous_lookup);
     let mut rendezvous_done = false;
     let mut pkarr_done = false;
 
@@ -441,13 +639,14 @@ async fn discover_peer_descriptors(
     rendezvous_protocol::dial_configured_rendezvous(&mut swarm, &config.libp2p_rendezvous_peers);
     swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse()?)?;
 
-    let mut query_interval = time::interval(Duration::from_millis(750));
+    let mut query_interval = time::interval(Duration::from_millis(600));
     let mut rendezvous_query_interval = time::interval(Duration::from_secs(2));
     let deadline = time::sleep(config.lookup_timeout);
     tokio::pin!(deadline);
     let fallback_grace = time::sleep(FALLBACK_ROUTE_DISCOVERY_GRACE);
     tokio::pin!(fallback_grace);
     let mut fallback_grace_elapsed = false;
+    let mut queried_after_first_peer = false;
 
     loop {
         tokio::select! {
@@ -463,7 +662,7 @@ async fn discover_peer_descriptors(
             result = &mut rendezvous_lookup, if !rendezvous_done => {
                 rendezvous_done = true;
                 match result {
-                    Ok(descriptors) => {
+                    Ok(Ok(descriptors)) => {
                         if descriptors.is_empty() {
                             tracing::debug!("rendezvous discovery returned no descriptors");
                         } else {
@@ -486,8 +685,11 @@ async fn discover_peer_descriptors(
                             break;
                         }
                     }
-                    Err(error) => {
+                    Ok(Err(error)) => {
                         tracing::debug!(%error, "rendezvous discovery failed");
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "rendezvous discovery task failed");
                     }
                 }
             }
@@ -531,17 +733,23 @@ async fn discover_peer_descriptors(
                 );
             }
             event = swarm.select_next_some() => {
-                if let libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, .. } = &event
-                    && config
+                if let libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, .. } = &event {
+                    if !queried_after_first_peer {
+                        queried_after_first_peer = true;
+                        let _ = swarm.behaviour_mut().kad.get_providers(provider_key.clone());
+                        let _ = swarm.behaviour_mut().kad.get_record(descriptor_key.clone());
+                    }
+                    if config
                         .libp2p_rendezvous_peers
                         .iter()
                         .any(|peer| peer.peer_id == *peer_id)
-                {
-                    discover_configured_libp2p_rendezvous(
-                        &mut swarm,
-                        &config.libp2p_rendezvous_peers,
-                        rendezvous_namespace.clone(),
-                    );
+                    {
+                        discover_configured_libp2p_rendezvous(
+                            &mut swarm,
+                            &config.libp2p_rendezvous_peers,
+                            rendezvous_namespace.clone(),
+                        );
+                    }
                 }
                 handle_discovery_swarm_event(
                     &mut swarm,
@@ -564,6 +772,9 @@ async fn discover_peer_descriptors(
         }
     }
 
+    if !rendezvous_done {
+        rendezvous_lookup.abort();
+    }
     if !pkarr_done {
         pkarr_lookup.abort();
     }

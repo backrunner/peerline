@@ -203,26 +203,47 @@ async fn try_direct_port_mapping(
     config: DirectPortMappingConfig,
 ) -> anyhow::Result<Option<DirectPortMappingLease>> {
     let mut last_error = None;
-    if config.enable_upnp {
-        match try_direct_upnp_port_mapping(bind).await {
-            Ok(Some(mapping)) => return Ok(Some(mapping)),
-            Ok(None) => {}
-            Err(error) => {
-                last_error = Some(error);
+    match (config.enable_upnp, config.enable_natpmp_pcp) {
+        (true, true) => {
+            let upnp = try_direct_upnp_port_mapping(bind);
+            let natpmp = try_direct_natpmp_pcp_port_mapping(bind);
+            tokio::pin!(upnp);
+            tokio::pin!(natpmp);
+            let mut upnp_done = false;
+            let mut natpmp_done = false;
+            while !upnp_done || !natpmp_done {
+                tokio::select! {
+                    res = &mut upnp, if !upnp_done => {
+                        upnp_done = true;
+                        match res {
+                            Ok(Some(mapping)) => return Ok(Some(mapping)),
+                            Ok(None) => {}
+                            Err(err) => last_error = Some(err),
+                        }
+                    }
+                    res = &mut natpmp, if !natpmp_done => {
+                        natpmp_done = true;
+                        match res {
+                            Ok(Some(mapping)) => return Ok(Some(mapping)),
+                            Ok(None) => {}
+                            Err(err) => last_error = Some(err),
+                        }
+                    }
+                }
             }
         }
-    }
-
-    if config.enable_natpmp_pcp {
-        match try_direct_natpmp_pcp_port_mapping(bind).await {
+        (true, false) => match try_direct_upnp_port_mapping(bind).await {
             Ok(Some(mapping)) => return Ok(Some(mapping)),
             Ok(None) => {}
-            Err(error) => {
-                last_error = Some(error);
-            }
-        }
+            Err(err) => last_error = Some(err),
+        },
+        (false, true) => match try_direct_natpmp_pcp_port_mapping(bind).await {
+            Ok(Some(mapping)) => return Ok(Some(mapping)),
+            Ok(None) => {}
+            Err(err) => last_error = Some(err),
+        },
+        (false, false) => {}
     }
-
     if let Some(error) = last_error {
         Err(error)
     } else {

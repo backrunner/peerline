@@ -16,9 +16,10 @@ use peerline_rendezvous_model::{
 use std::sync::{LazyLock, Mutex};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{sync::Notify, task::JoinHandle};
 
 const FORMAT_VERSION: u8 = 1;
 const RECORD_DIRECT_V4: u8 = 1;
@@ -29,6 +30,9 @@ const RECORD_PUBLIC_TUNNEL: u8 = 5;
 const RECORD_I2P: u8 = 6;
 const PKARR_TTL_SECS: u32 = 60;
 const PUBLIC_TUNNEL_PROVIDER_LABEL: &str = "pkarr";
+const FAST_DHT_RPC_TIMEOUT: Duration = Duration::from_millis(450);
+const STEADY_DHT_RPC_TIMEOUT: Duration = Duration::from_millis(1_200);
+const PUBLISH_DHT_RPC_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 pub(crate) const MAX_RAW_PAYLOAD_BYTES: usize = 924;
 
@@ -47,14 +51,15 @@ struct PublishRequest {
 }
 
 pub(crate) struct PublishWorker {
-    sender: mpsc::UnboundedSender<PublishRequest>,
+    latest: Arc<StdMutex<Option<PublishRequest>>>,
+    notify: Arc<Notify>,
     join: JoinHandle<()>,
 }
 
 impl Publisher {
     pub(crate) fn new(lookup_key: &LookupKey, timeout: Duration) -> anyhow::Result<Self> {
         Ok(Self {
-            client: build_client(timeout)?,
+            client: build_client(timeout.min(PUBLISH_DHT_RPC_TIMEOUT))?,
             keypair: keypair_for_lookup_key(lookup_key),
             last_payload: None,
         })
@@ -85,10 +90,19 @@ impl Publisher {
 impl PublishWorker {
     pub(crate) fn new(lookup_key: &LookupKey, timeout: Duration) -> anyhow::Result<Self> {
         let publisher = Publisher::new(lookup_key, timeout)?;
-        let (sender, mut receiver) = mpsc::unbounded_channel::<PublishRequest>();
+        let latest = Arc::new(StdMutex::new(None::<PublishRequest>));
+        let notify = Arc::new(Notify::new());
+        let worker_latest = Arc::clone(&latest);
+        let worker_notify = Arc::clone(&notify);
         let join = tokio::spawn(async move {
             let mut publisher = publisher;
-            while let Some(request) = receiver.recv().await {
+            loop {
+                let notified = worker_notify.notified();
+                let next = worker_latest.lock().expect("pkarr publish queue").take();
+                let Some(request) = next else {
+                    notified.await;
+                    continue;
+                };
                 if let Err(error) = publisher
                     .publish_descriptor(&request.descriptor, request.force)
                     .await
@@ -102,14 +116,24 @@ impl PublishWorker {
             }
         });
 
-        Ok(Self { sender, join })
+        Ok(Self {
+            latest,
+            notify,
+            join,
+        })
     }
 
+    /// Coalesce rapid address changes so slow DHT publishes always push the newest descriptor.
     pub(crate) fn publish_descriptor(&self, descriptor: &PeerDescriptor, force: bool) {
-        let _ = self.sender.send(PublishRequest {
-            descriptor: descriptor.clone(),
-            force,
-        });
+        {
+            let mut slot = self.latest.lock().expect("pkarr publish queue");
+            let merged_force = force || slot.as_ref().is_some_and(|prev| prev.force);
+            *slot = Some(PublishRequest {
+                descriptor: descriptor.clone(),
+                force: merged_force,
+            });
+        }
+        self.notify.notify_one();
     }
 }
 
@@ -121,17 +145,57 @@ impl Drop for PublishWorker {
 
 pub(crate) async fn resolve_peer_descriptor(
     lookup_key: &LookupKey,
-    timeout: Duration,
+    overall_timeout: Duration,
 ) -> anyhow::Result<Option<PeerDescriptor>> {
-    let client = build_client(timeout)?;
+    let deadline = tokio::time::Instant::now() + overall_timeout;
     let public_key = public_key_for_lookup_key(lookup_key);
-    let signed_packet = match client
-        .resolve(&public_key, ::pkarr::ResolvePolicy::NetworkOnly)
-        .await
+
+    // First pass uses a tight per-RPC DHT timeout so already-published records resolve rapidly
+    // without waiting multiple seconds for unresponsive DHT nodes.
+    let first_rpc_timeout = overall_timeout.min(FAST_DHT_RPC_TIMEOUT);
+    let fast_client = build_client(first_rpc_timeout)?;
+    if let Ok(Some(descriptor)) = resolve_once(&fast_client, &public_key, deadline).await {
+        return Ok(Some(descriptor));
+    }
+
+    if tokio::time::Instant::now() >= deadline {
+        return Ok(None);
+    }
+
+    let steady_client = build_client(overall_timeout.min(STEADY_DHT_RPC_TIMEOUT))?;
+    let mut backoff = Duration::from_millis(300);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        match resolve_once(&steady_client, &public_key, deadline).await {
+            Ok(Some(descriptor)) => return Ok(Some(descriptor)),
+            Ok(None) => {}
+            Err(error) => tracing::debug!(%error, "pkarr resolve attempt failed"),
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        tokio::time::sleep(backoff.min(deadline - now)).await;
+        backoff = (backoff * 2).min(Duration::from_millis(1_200));
+    }
+}
+
+async fn resolve_once(
+    client: &Client,
+    public_key: &PublicKey,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<Option<PeerDescriptor>> {
+    let signed_packet = match tokio::time::timeout_at(
+        deadline,
+        client.resolve(public_key, ::pkarr::ResolvePolicy::NetworkOnly),
+    )
+    .await
     {
-        Ok(packet) => packet,
-        Err(::pkarr::errors::ResolveError::NotFound) => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Ok(Ok(packet)) => packet,
+        Ok(Err(::pkarr::errors::ResolveError::NotFound)) | Err(_) => return Ok(None),
+        Ok(Err(error)) => return Err(error.into()),
     };
 
     Ok(Some(PkarrAnnouncementV1::from_signed_packet(

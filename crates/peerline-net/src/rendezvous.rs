@@ -178,44 +178,74 @@ async fn register_descriptor(
         descriptor,
     };
     let body = serde_json::to_vec(&request)?;
-    let client = client(config)?;
-    let mut published = 0usize;
+    let http_client = client(config)?;
+    register_descriptor_with_client(
+        &http_client,
+        &usable_endpoints,
+        &namespace,
+        &request,
+        &body,
+        config,
+    )
+    .await
+}
 
-    for endpoint in usable_endpoints {
-        let url = namespace_url(endpoint, &namespace)?;
-        match signed_request(&client, config, "POST", url, &body)
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => {
-                published += 1;
-                if response.status() == reqwest::StatusCode::CREATED {
-                    tracing::info!(
-                        endpoint = %endpoint,
-                        namespace = %namespace,
-                        peer_id = %request.descriptor.peer_id,
-                        "rendezvous registration accepted"
-                    );
-                } else {
-                    tracing::info!(
-                        endpoint = %endpoint,
-                        namespace = %namespace,
-                        peer_id = %request.descriptor.peer_id,
+async fn register_descriptor_with_client(
+    http_client: &reqwest::Client,
+    usable_endpoints: &[&Url],
+    namespace: &str,
+    request: &RendezvousRegisterRequest,
+    body: &[u8],
+    config: &RendezvousConfig,
+) -> anyhow::Result<bool> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for &endpoint in usable_endpoints {
+        let endpoint = endpoint.clone();
+        let url = namespace_url(&endpoint, namespace)?;
+        let req = signed_request(http_client, config, "POST", url, body);
+        let peer_id = request.descriptor.peer_id.clone();
+        let ns = namespace.to_string();
+        tasks.spawn(async move {
+            match req.send().await {
+                Ok(response) if response.status().is_success() => {
+                    if response.status() == reqwest::StatusCode::CREATED {
+                        tracing::info!(
+                            endpoint = %endpoint,
+                            namespace = %ns,
+                            peer_id = %peer_id,
+                            "rendezvous registration accepted"
+                        );
+                    } else {
+                        tracing::info!(
+                            endpoint = %endpoint,
+                            namespace = %ns,
+                            peer_id = %peer_id,
+                            status = %response.status(),
+                            "rendezvous registration refreshed"
+                        );
+                    }
+                    true
+                }
+                Ok(response) => {
+                    tracing::debug!(
                         status = %response.status(),
-                        "rendezvous registration refreshed"
+                        endpoint = %endpoint,
+                        "rendezvous publish rejected"
                     );
+                    false
+                }
+                Err(error) => {
+                    tracing::debug!(%error, endpoint = %endpoint, "rendezvous publish failed");
+                    false
                 }
             }
-            Ok(response) => {
-                tracing::debug!(
-                    status = %response.status(),
-                    endpoint = %endpoint,
-                    "rendezvous publish rejected"
-                );
-            }
-            Err(error) => {
-                tracing::debug!(%error, endpoint = %endpoint, "rendezvous publish failed");
-            }
+        });
+    }
+
+    let mut published = 0usize;
+    while let Some(joined) = tasks.join_next().await {
+        if matches!(joined, Ok(true)) {
+            published += 1;
         }
     }
 
@@ -419,6 +449,14 @@ async fn run_registration_keepalive(
     mut descriptor_rx: watch::Receiver<PeerDescriptor>,
     registration: watch::Sender<Option<bool>>,
 ) {
+    let shared_client = match client(&config) {
+        Ok(c) => Some(c),
+        Err(error) => {
+            tracing::warn!(%error, "could not build rendezvous HTTP client");
+            None
+        }
+    };
+    let namespace = rendezvous_namespace(&name, &code);
     let mut interval = time::interval(registration_keepalive_interval(&config));
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -428,13 +466,45 @@ async fn run_registration_keepalive(
                 if changed.is_err() { break; }
             }
         }
-        let descriptor = descriptor_rx.borrow_and_update().clone();
-        let registered = match register_descriptor(&name, &code, &descriptor, &config).await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                tracing::warn!(%error, "rendezvous registration refresh failed");
+        let mut descriptor = descriptor_rx.borrow_and_update().clone();
+        let registered = if let Some(http_client) = shared_client.as_ref() {
+            let endpoints = usable_endpoints(&config);
+            if endpoints.is_empty() {
                 false
+            } else {
+                descriptor.limit_http_endpoints();
+                let request = RendezvousRegisterRequest {
+                    ttl_seconds: config
+                        .registration_ttl
+                        .as_secs()
+                        .clamp(1, u64::from(u32::MAX)) as u32,
+                    descriptor,
+                };
+                match serde_json::to_vec(&request) {
+                    Ok(body) => match register_descriptor_with_client(
+                        http_client,
+                        &endpoints,
+                        &namespace,
+                        &request,
+                        &body,
+                        &config,
+                    )
+                    .await
+                    {
+                        Ok(accepted) => accepted,
+                        Err(error) => {
+                            tracing::warn!(%error, "rendezvous registration refresh failed");
+                            false
+                        }
+                    },
+                    Err(error) => {
+                        tracing::warn!(%error, "rendezvous registration serialization failed");
+                        false
+                    }
+                }
             }
+        } else {
+            false
         };
         registration.send_replace(Some(registered));
     }
@@ -460,37 +530,46 @@ pub async fn discover_peer_descriptors(
     let namespace = rendezvous_namespace(name, code);
     let client = client(config)?;
     let mut descriptors = Vec::new();
+    let mut tasks = tokio::task::JoinSet::new();
 
     for endpoint in usable_endpoints {
-        let url = namespace_url(endpoint, &namespace)?;
-        let response = match signed_request(&client, config, "GET", url, &[])
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => response,
-            Ok(response) => {
-                tracing::debug!(
-                    status = %response.status(),
-                    endpoint = %endpoint,
-                    "rendezvous discovery rejected"
-                );
-                continue;
+        let endpoint = endpoint.clone();
+        let url = namespace_url(&endpoint, &namespace)?;
+        let req = signed_request(&client, config, "GET", url, &[]);
+        tasks.spawn(async move {
+            let response = match req.send().await {
+                Ok(response) if response.status().is_success() => response,
+                Ok(response) => {
+                    tracing::debug!(
+                        status = %response.status(),
+                        endpoint = %endpoint,
+                        "rendezvous discovery rejected"
+                    );
+                    return Vec::new();
+                }
+                Err(error) => {
+                    tracing::debug!(%error, endpoint = %endpoint, "rendezvous discovery failed");
+                    return Vec::new();
+                }
+            };
+            match response.json::<RendezvousDiscoverResponse>().await {
+                Ok(payload) => payload
+                    .records
+                    .into_iter()
+                    .map(|record| record.descriptor)
+                    .collect(),
+                Err(error) => {
+                    tracing::debug!(%error, endpoint = %endpoint, "invalid rendezvous discovery payload");
+                    Vec::new()
+                }
             }
-            Err(error) => {
-                tracing::debug!(%error, endpoint = %endpoint, "rendezvous discovery failed");
-                continue;
-            }
-        };
+        });
+    }
 
-        let payload = match response.json::<RendezvousDiscoverResponse>().await {
-            Ok(payload) => payload,
-            Err(error) => {
-                tracing::debug!(%error, endpoint = %endpoint, "invalid rendezvous discovery payload");
-                continue;
-            }
-        };
-
-        descriptors.extend(payload.records.into_iter().map(|record| record.descriptor));
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok(found) = joined {
+            descriptors.extend(found);
+        }
     }
 
     descriptors.sort_by_key(|descriptor| {
@@ -506,13 +585,41 @@ pub async fn discover_peer_descriptors(
 }
 
 fn client(config: &RendezvousConfig) -> anyhow::Result<reqwest::Client> {
+    static DEFAULT_CLIENT_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(RendezvousConfig, reqwest::Client)>>,
+    > = std::sync::OnceLock::new();
+
+    if !matches!(
+        config.client_identity,
+        Some(RendezvousClientIdentity::PemPath(_))
+    ) {
+        let cache = DEFAULT_CLIENT_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(guard) = cache.lock()
+            && let Some((cached_cfg, cached_client)) = guard.as_ref()
+            && cached_cfg == config
+        {
+            return Ok(cached_client.clone());
+        }
+    }
+
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("peerline/{}", env!("CARGO_PKG_VERSION")))
+        .tcp_nodelay(true)
         .timeout(config.request_timeout);
     if let Some(identity) = &config.client_identity {
         builder = builder.identity(identity.load()?);
     }
-    builder.build().map_err(Into::into)
+    let built = builder.build()?;
+    if !matches!(
+        config.client_identity,
+        Some(RendezvousClientIdentity::PemPath(_))
+    ) {
+        let cache = DEFAULT_CLIENT_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((config.clone(), built.clone()));
+        }
+    }
+    Ok(built)
 }
 
 fn namespace_url(base: &Url, namespace: &str) -> anyhow::Result<Url> {

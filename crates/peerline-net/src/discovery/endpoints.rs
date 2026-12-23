@@ -67,14 +67,25 @@ pub(super) fn descriptor_candidates_for_discovery(
         });
     candidates.extend(i2p);
 
-    let libp2p = libp2p_endpoint_candidates(descriptor)
-        .into_iter()
-        .map(|addr| Candidate {
+    let mut libp2p_grouped: Vec<(RouteKind, Vec<String>)> = Vec::new();
+    for addr in libp2p_endpoint_candidates(descriptor) {
+        let route = route_kind_from_multiaddr(&addr, config.enable_turn);
+        let addr_str = addr.to_string();
+        if let Some((_, addrs)) = libp2p_grouped.iter_mut().find(|(kind, _)| *kind == route) {
+            if !addrs.contains(&addr_str) {
+                addrs.push(addr_str);
+            }
+        } else {
+            libp2p_grouped.push((route, vec![addr_str]));
+        }
+    }
+    for (route, addresses) in libp2p_grouped {
+        candidates.push(Candidate {
             peer_id: peer_id.clone(),
-            addresses: vec![addr.to_string()],
-            route: route_kind_from_multiaddr(&addr, config.enable_turn),
+            addresses,
+            route,
         });
-    candidates.extend(libp2p);
+    }
     rank_candidates(
         candidates
             .into_iter()
