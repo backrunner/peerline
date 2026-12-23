@@ -16,29 +16,35 @@ mod terminal;
 mod wait;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use futures::{StreamExt, stream::FuturesUnordered};
 use peerline_core::{
     Compression, ConfigStore, DEFAULT_DIRECT_PORT, DEFAULT_DIRECT_PORT_WINDOW, HumanCode,
     HumanName, NodeId, PeerlineEvent, TransferId, TransferStage, parse_ip_endpoint,
 };
 use peerline_net::{
-    Candidate, Libp2pRecvOptions, Libp2pSendOptions, PublicTunnelEndpoint, PublicTunnelProvider,
-    RecvOptions, RouteKind, SendOptions, TorOnionEndpoint, bind_direct_listener,
+    AuthenticatedStreamSession, AuthenticatedTunnelSession, Candidate, CandidateStream,
+    DynamicRecvEndpoints, Libp2pReceiver, Libp2pRecvOptions, Libp2pSendOptions, Libp2pStreamIo,
+    PublicTunnelEndpoint, PublicTunnelProvider, RecvAuth, RecvOptions, RouteKind, SendOptions,
+    TorOnionEndpoint, bind_direct_listener, connect_authenticated_direct,
+    connect_authenticated_i2p, connect_authenticated_libp2p, connect_authenticated_public_tunnel,
+    connect_authenticated_tor_onion, descriptor_for_plan, discover_peer_candidates_stream,
 };
+use peerline_transfer::TransferPlan;
 use rand::RngExt;
 use std::{
     io::{ErrorKind, IsTerminal, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use terminal::{init_tracing, register_activity_log_sender, spawn_send_tui, spawn_terminal_ui};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader},
+    net::TcpStream,
     process::{Child, Command as TokioCommand},
     sync::{mpsc, watch},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 use wait::{
     ReceiverPath, RecvOutcome, RetryDecision, TaskOutcome, drain_retry_signals, format_duration,
@@ -61,8 +67,10 @@ struct Cli {
 
 const DEFAULT_RECV_IDLE_TIMEOUT_MINUTES: f64 = 10.0;
 const DEFAULT_RETRY_ATTEMPTS: usize = 5;
-const TOR_FALLBACK_DELAY: Duration = Duration::from_secs(3);
-const I2P_FALLBACK_DELAY: Duration = Duration::from_secs(3);
+const HAPPY_EYEBALLS_DIRECT_STAGGER: Duration = Duration::from_millis(120);
+const HAPPY_EYEBALLS_RELAY_STAGGER: Duration = Duration::from_millis(350);
+const TOR_FALLBACK_DELAY: Duration = Duration::from_millis(2_500);
+const I2P_FALLBACK_DELAY: Duration = Duration::from_millis(2_500);
 
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -265,6 +273,9 @@ async fn recv(args: RecvArgs) -> anyhow::Result<()> {
     let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), args.port);
     let (listener, actual_bind) = bind_direct_listener(bind).await?;
     let destination = std::env::current_dir()?;
+    // Prewarm OPAQUE Argon2 credentials immediately in the background so incoming handshakes
+    // respond in < 0.2ms instead of blocking the async executor for 40–350ms.
+    let recv_auth = RecvAuth::prewarm(name.clone(), code.clone());
 
     let interactive =
         !args.no_tui && std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
@@ -341,85 +352,139 @@ async fn recv(args: RecvArgs) -> anyhow::Result<()> {
     if code.is_low_entropy() {
         tracing::warn!("code entropy looks low; generated codes are safer on public networks");
     }
-    let public_tunnel = match tunnel_provider {
-        Some(provider) => {
-            match wait_with_quit(start_public_tunnel(provider), &mut quit_rx).await? {
-                TaskOutcome::Completed(tunnel) => Some(tunnel),
-                TaskOutcome::Quit => {
-                    finish_recv(network_events, events, event_fanout, tui_task).await;
-                    return Ok(());
+
+    // Start persistent libp2p + direct TCP receiving IMMEDIATELY at t = 0ms while slower
+    // overlay tunnels (Tor, I2P, cloudflared/localtunnel/tmole) warm up asynchronously
+    // in the background and hot-update the published descriptor when ready.
+    let (dynamic_endpoints_tx, dynamic_endpoints_rx) =
+        watch::channel(DynamicRecvEndpoints::default());
+    let mut libp2p_receiver = Libp2pReceiver::bind(
+        Libp2pRecvOptions {
+            name: name.clone(),
+            code: code.clone(),
+            direct_bind: actual_bind,
+            destination: destination.clone(),
+            overwrite: args.overwrite,
+            discovery: discovery.clone(),
+            public_tunnel_endpoints: Vec::new(),
+            tor_onion_endpoints: Vec::new(),
+            i2p_endpoints: Vec::new(),
+            events: events.clone(),
+            auth: Some(recv_auth.clone()),
+        },
+        Some(dynamic_endpoints_rx),
+    )
+    .await?;
+
+    let (public_tunnel_tx, public_tunnel_rx) =
+        watch::channel::<Option<Result<Arc<RunningPublicTunnel>, String>>>(None);
+    let (tor_tx, tor_rx) =
+        watch::channel::<Option<Result<Option<Arc<RunningTorOnion>>, String>>>(None);
+    let (i2p_tx, i2p_rx) = watch::channel::<Option<Option<Arc<i2p::RunningI2p>>>>(None);
+    let mut bg_tasks: Vec<JoinHandle<()>> = Vec::new();
+
+    if let Some(provider) = tunnel_provider {
+        let dyn_tx = dynamic_endpoints_tx.clone();
+        let net_ev = network_events.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            match start_public_tunnel(provider).await {
+                Ok(tunnel) => {
+                    let msg = format!(
+                        "public tunnel: {} {} (local {})",
+                        tunnel.provider.label(),
+                        tunnel.endpoint.url,
+                        tunnel.local_addr
+                    );
+                    if interactive {
+                        let _ = net_ev.send(PeerlineEvent::Message(msg));
+                    } else {
+                        println!("{msg}");
+                        let _ = std::io::stdout().flush();
+                    }
+                    dyn_tx.send_modify(|ep| {
+                        ep.public_tunnel_endpoints = vec![tunnel.endpoint.clone()];
+                    });
+                    let _ = public_tunnel_tx.send(Some(Ok(Arc::new(tunnel))));
+                }
+                Err(error) => {
+                    let _ = public_tunnel_tx.send(Some(Err(error.to_string())));
                 }
             }
-        }
-        None => None,
-    };
-    let public_tunnel_endpoints = public_tunnel
-        .as_ref()
-        .map(|tunnel| vec![tunnel.endpoint.clone()])
-        .unwrap_or_default();
-    if let Some(tunnel) = public_tunnel.as_ref() {
-        announce(format!(
-            "public tunnel: {} {} (local {})",
-            tunnel.provider.label(),
-            tunnel.endpoint.url,
-            tunnel.local_addr
-        ));
+        }));
     }
-    let tor_onion = if discovery.enable_tor {
-        match wait_with_quit(start_tor_onion(), &mut quit_rx).await {
-            Ok(TaskOutcome::Completed(tor)) => Some(tor),
-            Ok(TaskOutcome::Quit) => {
-                finish_recv(network_events, events, event_fanout, tui_task).await;
-                return Ok(());
+
+    if discovery.enable_tor {
+        let dyn_tx = dynamic_endpoints_tx.clone();
+        let net_ev = network_events.clone();
+        let require_tor = args.tor;
+        bg_tasks.push(tokio::spawn(async move {
+            match start_tor_onion().await {
+                Ok(tor) => {
+                    let msg = format!("tor onion: {} (local {})", tor.endpoint.url, tor.local_addr);
+                    if interactive {
+                        let _ = net_ev.send(PeerlineEvent::Message(msg));
+                    } else {
+                        println!("{msg}");
+                        let _ = std::io::stdout().flush();
+                    }
+                    dyn_tx.send_modify(|ep| {
+                        ep.tor_onion_endpoints = vec![tor.endpoint.clone()];
+                    });
+                    let _ = tor_tx.send(Some(Ok(Some(Arc::new(tor)))));
+                }
+                Err(error) if require_tor => {
+                    let _ = tor_tx.send(Some(Err(format!(
+                        "could not start required Tor onion listener: {error:#}"
+                    ))));
+                }
+                Err(error) => {
+                    let msg = format!("Tor onion unavailable: {error}; continuing without Tor");
+                    if interactive {
+                        let _ = net_ev.send(PeerlineEvent::Message(msg));
+                    } else {
+                        println!("{msg}");
+                        let _ = std::io::stdout().flush();
+                    }
+                    let _ = tor_tx.send(Some(Ok(None)));
+                }
             }
-            Err(error) if args.tor => {
-                finish_recv(network_events, events, event_fanout, tui_task).await;
-                return Err(error.context("could not start required Tor onion listener"));
-            }
-            Err(error) => {
-                let message = format!("Tor onion unavailable: {error}; continuing without Tor");
-                announce(message);
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let tor_onion_endpoints = tor_onion
-        .as_ref()
-        .map(|tor| vec![tor.endpoint.clone()])
-        .unwrap_or_default();
-    if let Some(tor) = tor_onion.as_ref() {
-        announce(format!(
-            "tor onion: {} (local {})",
-            tor.endpoint.url, tor.local_addr
-        ));
+        }));
     }
-    let i2p = if discovery.enable_i2p {
-        match wait_with_quit(i2p::start_i2p(discovery.i2p_sam), &mut quit_rx).await {
-            Ok(TaskOutcome::Completed(i2p)) => Some(i2p),
-            Ok(TaskOutcome::Quit) => {
-                finish_recv(network_events, events, event_fanout, tui_task).await;
-                return Ok(());
+
+    if discovery.enable_i2p {
+        let dyn_tx = dynamic_endpoints_tx.clone();
+        let net_ev = network_events.clone();
+        let sam = discovery.i2p_sam;
+        bg_tasks.push(tokio::spawn(async move {
+            match i2p::start_i2p(sam).await {
+                Ok(i2p) => {
+                    let msg = format!(
+                        "i2p: {} via SAM {} (local {})",
+                        i2p.endpoint.url, sam, i2p.local_addr
+                    );
+                    if interactive {
+                        let _ = net_ev.send(PeerlineEvent::Message(msg));
+                    } else {
+                        println!("{msg}");
+                        let _ = std::io::stdout().flush();
+                    }
+                    dyn_tx.send_modify(|ep| {
+                        ep.i2p_endpoints = vec![i2p.endpoint.clone()];
+                    });
+                    let _ = i2p_tx.send(Some(Some(Arc::new(i2p))));
+                }
+                Err(error) => {
+                    let msg = format!("I2P unavailable: {error}; continuing without I2P");
+                    if interactive {
+                        let _ = net_ev.send(PeerlineEvent::Message(msg));
+                    } else {
+                        println!("{msg}");
+                        let _ = std::io::stdout().flush();
+                    }
+                    let _ = i2p_tx.send(Some(None));
+                }
             }
-            Err(error) => {
-                let message = format!("I2P unavailable: {error}; continuing without I2P");
-                announce(message);
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let i2p_endpoints = i2p
-        .as_ref()
-        .map(|i2p| vec![i2p.endpoint.clone()])
-        .unwrap_or_default();
-    if let Some(i2p) = i2p.as_ref() {
-        announce(format!(
-            "i2p: {} via SAM {} (local {})",
-            i2p.endpoint.url, discovery.i2p_sam, i2p.local_addr
-        ));
+        }));
     }
 
     let mut transfers = 0usize;
@@ -430,96 +495,111 @@ async fn recv(args: RecvArgs) -> anyhow::Result<()> {
         let _ = network_events.send(PeerlineEvent::Message(
             "ready for the next transfer".to_string(),
         ));
+        let base_recv_options = RecvOptions {
+            name: name.clone(),
+            code: code.clone(),
+            bind: actual_bind,
+            destination: destination.clone(),
+            overwrite: args.overwrite,
+            events: events.clone(),
+            auth: Some(recv_auth.clone()),
+        };
+
         let mut receiver_paths = vec![
             ReceiverPath::new(
                 "direct",
-                peerline_net::recv_once_bound(
-                    &listener,
-                    RecvOptions {
-                        name: name.clone(),
-                        code: code.clone(),
-                        bind: actual_bind,
-                        destination: destination.clone(),
-                        overwrite: args.overwrite,
-                        events: events.clone(),
-                    },
-                ),
+                peerline_net::recv_once_bound(&listener, base_recv_options.clone()),
             ),
-            ReceiverPath::new(
-                "libp2p",
-                peerline_net::recv_libp2p(Libp2pRecvOptions {
-                    name: name.clone(),
-                    code: code.clone(),
-                    direct_bind: actual_bind,
-                    destination: destination.clone(),
-                    overwrite: args.overwrite,
-                    discovery: discovery.clone(),
-                    public_tunnel_endpoints: public_tunnel_endpoints.clone(),
-                    tor_onion_endpoints: tor_onion_endpoints.clone(),
-                    i2p_endpoints: i2p_endpoints.clone(),
-                    events: events.clone(),
-                }),
-            ),
+            ReceiverPath::new("libp2p", libp2p_receiver.recv_next()),
         ];
-        if let Some(tunnel) = public_tunnel.as_ref() {
-            receiver_paths.push(ReceiverPath::new(
-                "public-tunnel",
-                peerline_net::recv_public_tunnel_bound(
-                    &tunnel.listener,
-                    RecvOptions {
-                        name: name.clone(),
-                        code: code.clone(),
-                        bind: actual_bind,
-                        destination: destination.clone(),
-                        overwrite: args.overwrite,
-                        events: events.clone(),
-                    },
-                    tunnel.endpoint.url.clone(),
-                ),
-            ));
-        }
-        if let Some(i2p) = i2p.as_ref() {
-            receiver_paths.push(ReceiverPath::new(
-                "i2p",
-                peerline_net::recv_i2p_bound(
-                    &i2p.listener,
-                    RecvOptions {
-                        name: name.clone(),
-                        code: code.clone(),
-                        bind: actual_bind,
-                        destination: destination.clone(),
-                        overwrite: args.overwrite,
-                        events: events.clone(),
-                    },
-                    i2p.endpoint.url.clone(),
-                ),
-            ));
-        }
-        if let Some(tor) = tor_onion.as_ref() {
-            receiver_paths.push(ReceiverPath::new(
-                "tor-onion",
-                peerline_net::recv_tor_onion_bound(
-                    &tor.listener,
-                    RecvOptions {
-                        name: name.clone(),
-                        code: code.clone(),
-                        bind: actual_bind,
-                        destination: destination.clone(),
-                        overwrite: args.overwrite,
-                        events: events.clone(),
-                    },
-                    tor.endpoint.url.clone(),
-                ),
-            ));
+
+        if tunnel_provider.is_some() {
+            let rx = public_tunnel_rx.clone();
+            let opts = base_recv_options.clone();
+            receiver_paths.push(ReceiverPath::new("public-tunnel", async move {
+                let tunnel_res = wait_slot(rx).await;
+                match tunnel_res {
+                    Ok(tunnel) => {
+                        peerline_net::recv_public_tunnel_bound(
+                            &tunnel.listener,
+                            opts,
+                            tunnel.endpoint.url.clone(),
+                        )
+                        .await
+                    }
+                    Err(err_msg) => anyhow::bail!("{err_msg}"),
+                }
+            }));
         }
 
-        match wait_for_recv_activity(
-            wait_for_receiver(receiver_paths),
-            &mut quit_rx,
-            &mut activity_rx,
-            idle_timeout,
-        )
-        .await
+        if discovery.enable_i2p {
+            let rx = i2p_rx.clone();
+            let opts = base_recv_options.clone();
+            receiver_paths.push(ReceiverPath::new("i2p", async move {
+                match wait_slot(rx).await {
+                    Some(i2p) => {
+                        peerline_net::recv_i2p_bound(&i2p.listener, opts, i2p.endpoint.url.clone())
+                            .await
+                    }
+                    None => std::future::pending().await,
+                }
+            }));
+        }
+
+        if discovery.enable_tor {
+            let rx = tor_rx.clone();
+            let opts = base_recv_options;
+            receiver_paths.push(ReceiverPath::new("tor-onion", async move {
+                match wait_slot(rx).await {
+                    Ok(Some(tor)) => {
+                        peerline_net::recv_tor_onion_bound(
+                            &tor.listener,
+                            opts,
+                            tor.endpoint.url.clone(),
+                        )
+                        .await
+                    }
+                    Ok(None) => std::future::pending().await,
+                    Err(err_msg) => anyhow::bail!("{err_msg}"),
+                }
+            }));
+        }
+
+        // Surface required `--tunnel` / `--tor` failures immediately even while direct/libp2p wait.
+        let tunnel_err_rx = public_tunnel_rx.clone();
+        let tor_err_rx = tor_rx.clone();
+        let required_failure_guard = async {
+            let check_tunnel = async move {
+                if tunnel_provider.is_some()
+                    && let Err(msg) = wait_slot(tunnel_err_rx).await
+                {
+                    return anyhow::anyhow!("{msg}");
+                }
+                std::future::pending().await
+            };
+            let check_tor = async move {
+                if args.tor
+                    && let Err(msg) = wait_slot(tor_err_rx).await
+                {
+                    return anyhow::anyhow!("{msg}");
+                }
+                std::future::pending().await
+            };
+            tokio::select! {
+                err = check_tunnel => err,
+                err = check_tor => err,
+            }
+        };
+
+        let recv_future = async {
+            tokio::select! {
+                res = wait_for_receiver(receiver_paths) => res,
+                err = required_failure_guard => Err(err),
+            }
+        };
+
+        match wait_for_recv_activity(recv_future, &mut quit_rx, &mut activity_rx, idle_timeout)
+            .await
         {
             Ok(RecvOutcome::Completed(received)) => {
                 transfers += 1;
@@ -550,6 +630,10 @@ async fn recv(args: RecvArgs) -> anyhow::Result<()> {
                 break;
             }
             Err(error) => {
+                for task in bg_tasks {
+                    task.abort();
+                }
+                libp2p_receiver.shutdown().await;
                 let _ = network_events.send(PeerlineEvent::StageChanged(TransferStage::Failed(
                     error.to_string(),
                 )));
@@ -559,12 +643,26 @@ async fn recv(args: RecvArgs) -> anyhow::Result<()> {
         }
     }
 
+    for task in bg_tasks {
+        task.abort();
+    }
+    libp2p_receiver.shutdown().await;
     finish_recv(network_events, events, event_fanout, tui_task).await;
     println!(
         "receiver stopped after {} transfer(s), {} file(s), {} bytes",
         transfers, files, bytes
     );
     Ok(())
+}
+
+async fn wait_slot<T: Clone>(mut rx: watch::Receiver<Option<T>>) -> T {
+    if let Some(val) = rx.borrow().as_ref() {
+        return val.clone();
+    }
+    match rx.wait_for(Option::is_some).await {
+        Ok(guard) => guard.as_ref().expect("slot populated").clone(),
+        Err(_) => std::future::pending().await,
+    }
 }
 
 async fn send(args: SendArgs) -> anyhow::Result<()> {
@@ -799,8 +897,11 @@ async fn direct_send_with_retries(
     retry_attempts: usize,
     events: Option<mpsc::UnboundedSender<PeerlineEvent>>,
 ) -> anyhow::Result<peerline_net::SentTransfer> {
-    emit_send_message(&events, "building archive from selected paths");
-    let archive = peerline_transfer::create_archive(&paths, compression)?;
+    emit_send_message(&events, "scanning selected paths");
+    let paths_for_plan = paths.clone();
+    let transfer_plan =
+        tokio::task::spawn_blocking(move || TransferPlan::prepare(&paths_for_plan, compression))
+            .await??;
     let transfer_id = TransferId::random();
     let mut last_error = None;
 
@@ -819,7 +920,7 @@ async fn direct_send_with_retries(
 
         let result = match target {
             DirectTarget::Exact(endpoint) => {
-                peerline_net::send_prebuilt_direct(
+                peerline_net::send_plan_direct(
                     SendOptions {
                         endpoint,
                         name: None,
@@ -829,13 +930,13 @@ async fn direct_send_with_retries(
                         compression,
                         events: events.clone(),
                     },
-                    &archive,
+                    &transfer_plan,
                     transfer_id,
                 )
                 .await
             }
             DirectTarget::Ip(ip) => {
-                peerline_net::send_prebuilt_direct_probe(
+                peerline_net::send_plan_direct_probe(
                     SendOptions {
                         endpoint: SocketAddr::new(ip, DEFAULT_DIRECT_PORT),
                         name: None,
@@ -845,7 +946,7 @@ async fn direct_send_with_retries(
                         compression,
                         events: events.clone(),
                     },
-                    &archive,
+                    &transfer_plan,
                     transfer_id,
                 )
                 .await
@@ -874,12 +975,72 @@ struct NamedSendPlan {
     retry_attempts: usize,
 }
 
+enum WinningNamedSession {
+    Direct(AuthenticatedStreamSession<TcpStream>),
+    Tunnel(AuthenticatedTunnelSession),
+    Libp2p(AuthenticatedStreamSession<Libp2pStreamIo>),
+}
+
+impl WinningNamedSession {
+    async fn transfer(
+        self,
+        transfer_plan: &TransferPlan,
+        plan: &NamedSendPlan,
+        transfer_id: TransferId,
+    ) -> anyhow::Result<peerline_net::SentTransfer> {
+        let descriptor = descriptor_for_plan(
+            &SendOptions {
+                endpoint: "127.0.0.1:0".parse().expect("static endpoint"),
+                name: Some(plan.name.clone()),
+                code: plan.code.clone(),
+                source_id: plan.source_id,
+                paths: Vec::new(),
+                compression: plan.compression,
+                events: None,
+            },
+            transfer_plan,
+        );
+        match self {
+            Self::Direct(session) => {
+                session
+                    .transfer_plan(transfer_plan, &plan.events, transfer_id, descriptor)
+                    .await
+            }
+            Self::Tunnel(session) => {
+                session
+                    .transfer_plan(transfer_plan, &plan.events, transfer_id, descriptor)
+                    .await
+            }
+            Self::Libp2p(session) => {
+                session
+                    .transfer_plan(transfer_plan, &plan.events, transfer_id, descriptor)
+                    .await
+            }
+        }
+    }
+}
+
 async fn named_send_with_retries(
     plan: NamedSendPlan,
     quit_rx: &mut Option<watch::Receiver<bool>>,
 ) -> anyhow::Result<TaskOutcome<peerline_net::SentTransfer>> {
-    emit_send_message(&plan.events, "building archive from selected paths");
-    let archive = peerline_transfer::create_archive(&plan.paths, plan.compression)?;
+    emit_send_message(&plan.events, "scanning selected paths and discovering peer");
+    // Launch streaming multi-backend peer discovery at t = 0ms IN PARALLEL with metadata scan.
+    let mut initial_discovery = Some(discover_peer_candidates_stream(
+        plan.name.clone(),
+        plan.code.clone(),
+        plan.discovery.clone(),
+    ));
+    let paths_for_plan = plan.paths.clone();
+    let compression = plan.compression;
+    let plan_future = async {
+        tokio::task::spawn_blocking(move || TransferPlan::prepare(&paths_for_plan, compression))
+            .await?
+    };
+    let transfer_plan = match wait_with_quit(plan_future, quit_rx).await? {
+        TaskOutcome::Completed(built) => built,
+        TaskOutcome::Quit => return Ok(TaskOutcome::Quit),
+    };
     let transfer_id = TransferId::random();
     let mut last_error = None;
 
@@ -897,7 +1058,15 @@ async fn named_send_with_retries(
             tokio::time::sleep(delay).await;
         }
 
-        match named_send_attempt(&plan, &archive, transfer_id, quit_rx).await {
+        let stream = initial_discovery.take().unwrap_or_else(|| {
+            discover_peer_candidates_stream(
+                plan.name.clone(),
+                plan.code.clone(),
+                plan.discovery.clone(),
+            )
+        });
+
+        match named_send_attempt(&plan, &transfer_plan, transfer_id, stream, quit_rx).await {
             Ok(TaskOutcome::Completed(sent)) => return Ok(TaskOutcome::Completed(sent)),
             Ok(TaskOutcome::Quit) => return Ok(TaskOutcome::Quit),
             Err(error) if is_fatal_error(&error) => return Err(error),
@@ -910,80 +1079,122 @@ async fn named_send_with_retries(
 
 async fn named_send_attempt(
     plan: &NamedSendPlan,
-    archive: &peerline_transfer::Archive,
+    transfer_plan: &TransferPlan,
     transfer_id: TransferId,
+    mut candidate_stream: CandidateStream,
     quit_rx: &mut Option<watch::Receiver<bool>>,
 ) -> anyhow::Result<TaskOutcome<peerline_net::SentTransfer>> {
     tracing::info!(
         peer = %plan.name,
-        "discovering routes through pkarr/mainline, rendezvous, DHT, and mDNS"
-    );
-    let discovery_future = peerline_net::discovery::discover_peer_candidates(
-        &plan.name,
-        &plan.code,
-        plan.discovery.clone(),
-    );
-    let candidates = match wait_with_quit(discovery_future, quit_rx).await {
-        Ok(TaskOutcome::Completed(candidates)) if !candidates.is_empty() => candidates,
-        Ok(TaskOutcome::Completed(_)) => {
-            let message = format!("could not discover a route for {}", plan.name);
-            emit_send_message(&plan.events, message.clone());
-            anyhow::bail!("{message}");
-        }
-        Ok(TaskOutcome::Quit) => {
-            return Ok(TaskOutcome::Quit);
-        }
-        Err(error) => {
-            return Err(error);
-        }
-    };
-    emit_send_message(
-        &plan.events,
-        format!(
-            "discovered routes: {}",
-            format_candidate_routes(&candidates)
-        ),
+        "streaming routes through pkarr/mainline, rendezvous, DHT, and mDNS"
     );
 
-    let delay_anonymous_fallback = candidates.iter().any(|candidate| {
-        !matches!(candidate.route, RouteKind::TorOnion | RouteKind::I2p)
-            && route_allowed(&candidate.route, &plan.discovery)
-    });
-    let mut attempts = FuturesUnordered::new();
-    let mut queued_attempts = 0usize;
-    for candidate in candidates {
-        if !route_allowed(&candidate.route, &plan.discovery) {
-            continue;
-        }
+    let winning_session =
+        match race_authenticated_named_session(plan, transfer_plan, &mut candidate_stream, quit_rx)
+            .await?
+        {
+            TaskOutcome::Completed(session) => session,
+            TaskOutcome::Quit => return Ok(TaskOutcome::Quit),
+        };
+    // Stop background discovery immediately now that an authenticated route won.
+    drop(candidate_stream);
 
-        if let Some(sender) = plan.events.as_ref() {
-            let _ = sender.send(PeerlineEvent::Message(format!(
-                "trying {} via {}",
-                candidate.peer_id,
-                route_label(&candidate.route)
-            )));
-        }
+    let transfer_fut = winning_session.transfer(transfer_plan, plan, transfer_id);
+    wait_with_quit(transfer_fut, quit_rx).await
+}
 
-        let candidate_plan = plan.clone();
-        let candidate_delay = delay_anonymous_fallback
-            && matches!(candidate.route, RouteKind::TorOnion | RouteKind::I2p);
-        attempts.push(async move {
-            if candidate_delay {
-                let delay = match candidate.route {
-                    RouteKind::I2p => I2P_FALLBACK_DELAY,
-                    _ => TOR_FALLBACK_DELAY,
-                };
-                tokio::time::sleep(delay).await;
-            }
-            let candidate_route = candidate.route.clone();
-            let result = send_candidate(&candidate, &candidate_plan, archive, transfer_id).await;
-            (candidate_route, result)
-        });
-        queued_attempts += 1;
+fn candidate_stagger_delay(
+    candidate: &Candidate,
+    in_flight: usize,
+    saw_non_anonymous: bool,
+) -> Duration {
+    if in_flight == 0
+        && (!matches!(candidate.route, RouteKind::TorOnion | RouteKind::I2p) || !saw_non_anonymous)
+    {
+        return Duration::ZERO;
     }
+    match candidate.route {
+        RouteKind::TorOnion => {
+            if saw_non_anonymous {
+                TOR_FALLBACK_DELAY
+            } else {
+                Duration::from_millis(400)
+            }
+        }
+        RouteKind::I2p => {
+            if saw_non_anonymous {
+                I2P_FALLBACK_DELAY
+            } else {
+                Duration::from_millis(400)
+            }
+        }
+        RouteKind::WebRtcTurn | RouteKind::Libp2pRelay => HAPPY_EYEBALLS_RELAY_STAGGER,
+        _ => HAPPY_EYEBALLS_DIRECT_STAGGER,
+    }
+}
 
-    let mut last_error = None;
-    while queued_attempts > 0 {
+async fn race_authenticated_named_session(
+    plan: &NamedSendPlan,
+    transfer_plan: &TransferPlan,
+    candidate_stream: &mut CandidateStream,
+    quit_rx: &mut Option<watch::Receiver<bool>>,
+) -> anyhow::Result<TaskOutcome<WinningNamedSession>> {
+    let mut pending: Vec<Candidate> = Vec::new();
+    let mut discovered_any = false;
+    let mut saw_non_anonymous = false;
+    let mut discovery_open = true;
+    let mut dials: JoinSet<(RouteKind, anyhow::Result<WinningNamedSession>)> = JoinSet::new();
+    let mut in_flight = 0usize;
+    let mut last_error: Option<anyhow::Error> = None;
+    let mut next_launch_at: Option<tokio::time::Instant> = None;
+
+    let launch_top_pending =
+        |pending: &mut Vec<Candidate>,
+         dials: &mut JoinSet<(RouteKind, anyhow::Result<WinningNamedSession>)>,
+         in_flight: &mut usize,
+         next_launch_at: &mut Option<tokio::time::Instant>,
+         saw_non_anonymous: bool,
+         is_first_overall: bool| {
+            if pending.is_empty() {
+                *next_launch_at = None;
+                return;
+            }
+            let candidate = pending.remove(0);
+            if let Some(sender) = plan.events.as_ref() {
+                let _ = sender.send(PeerlineEvent::Message(format!(
+                    "trying {} via {}",
+                    candidate.peer_id,
+                    route_label(&candidate.route)
+                )));
+            }
+            let candidate_plan = plan.clone();
+            let tp = transfer_plan.clone();
+            let speculative = is_first_overall;
+            dials.spawn(async move {
+                let route = candidate.route.clone();
+                let result =
+                    connect_candidate_session(&candidate, &candidate_plan, &tp, speculative).await;
+                (route, result)
+            });
+            *in_flight += 1;
+            *next_launch_at = pending.first().map(|next_cand| {
+                tokio::time::Instant::now()
+                    + candidate_stagger_delay(next_cand, *in_flight, saw_non_anonymous)
+            });
+        };
+
+    loop {
+        if !discovery_open && pending.is_empty() && in_flight == 0 {
+            break;
+        }
+
+        let stagger_sleep = async {
+            if let Some(deadline) = next_launch_at {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         let quit_future = async {
             if let Some(rx) = quit_rx.as_mut() {
                 wait_for_send_quit(rx).await
@@ -993,34 +1204,126 @@ async fn named_send_attempt(
         };
 
         tokio::select! {
-            maybe_result = attempts.next() => {
-                let Some((candidate_route, result)) = maybe_result else {
-                    break;
-                };
-                queued_attempts -= 1;
-                match result {
-                    Ok(sent) => {
-                        return Ok(TaskOutcome::Completed(sent));
-                    }
-                    Err(error) => {
-                        if let Some(sender) = plan.events.as_ref() {
-                            let _ = sender.send(PeerlineEvent::Message(format!(
-                                "{} via {} failed: {error}",
-                                plan.name,
-                                route_label(&candidate_route)
-                            )));
-                        }
-                        remember_send_error(&mut last_error, error);
-                    }
-                }
-            }
             quit = quit_future => {
                 if quit {
+                    dials.abort_all();
                     return Ok(TaskOutcome::Quit);
                 }
                 *quit_rx = None;
             }
+            maybe_batch = candidate_stream.next_batch(), if discovery_open => {
+                match maybe_batch {
+                    Some(batch) => {
+                        let allowed: Vec<Candidate> = batch
+                            .into_iter()
+                            .filter(|c| route_allowed(&c.route, &plan.discovery))
+                            .collect();
+                        if !allowed.is_empty() {
+                            let was_first = !discovered_any;
+                            discovered_any = true;
+                            emit_send_message(
+                                &plan.events,
+                                format!("discovered routes: {}", format_candidate_routes(&allowed)),
+                            );
+                            if allowed.iter().any(|c| !matches!(c.route, RouteKind::TorOnion | RouteKind::I2p)) {
+                                saw_non_anonymous = true;
+                            }
+                            pending.extend(allowed);
+                            pending = peerline_net::discovery::rank_candidates(pending);
+                            if in_flight == 0 {
+                                let delay = pending
+                                    .first()
+                                    .map(|c| candidate_stagger_delay(c, 0, saw_non_anonymous))
+                                    .unwrap_or(Duration::ZERO);
+                                if delay.is_zero() {
+                                    launch_top_pending(
+                                        &mut pending,
+                                        &mut dials,
+                                        &mut in_flight,
+                                        &mut next_launch_at,
+                                        saw_non_anonymous,
+                                        was_first,
+                                    );
+                                } else {
+                                    next_launch_at = Some(tokio::time::Instant::now() + delay);
+                                }
+                            } else if next_launch_at.is_none() {
+                                next_launch_at = pending.first().map(|next_cand| {
+                                    tokio::time::Instant::now()
+                                        + candidate_stagger_delay(next_cand, in_flight, saw_non_anonymous)
+                                });
+                            }
+                        }
+                    }
+                    None => {
+                        discovery_open = false;
+                        if in_flight == 0 && !pending.is_empty() {
+                            launch_top_pending(
+                                &mut pending,
+                                &mut dials,
+                                &mut in_flight,
+                                &mut next_launch_at,
+                                saw_non_anonymous,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+            _ = stagger_sleep, if next_launch_at.is_some() && !pending.is_empty() => {
+                launch_top_pending(
+                    &mut pending,
+                    &mut dials,
+                    &mut in_flight,
+                    &mut next_launch_at,
+                    saw_non_anonymous,
+                    false,
+                );
+            }
+            Some(joined) = dials.join_next(), if in_flight > 0 => {
+                in_flight -= 1;
+                match joined {
+                    Ok((winning_route, Ok(session))) => {
+                        // Cancel all slower competing dials before starting data transfer!
+                        dials.abort_all();
+                        emit_send_message(
+                            &plan.events,
+                            format!("connected to {} via {}", plan.name, route_label(&winning_route)),
+                        );
+                        return Ok(TaskOutcome::Completed(session));
+                    }
+                    Ok((failed_route, Err(error))) => {
+                        if let Some(sender) = plan.events.as_ref() {
+                            let _ = sender.send(PeerlineEvent::Message(format!(
+                                "{} via {} failed: {error}",
+                                plan.name,
+                                route_label(&failed_route)
+                            )));
+                        }
+                        remember_send_error(&mut last_error, error);
+                        if in_flight == 0 && !pending.is_empty() {
+                            launch_top_pending(
+                                &mut pending,
+                                &mut dials,
+                                &mut in_flight,
+                                &mut next_launch_at,
+                                saw_non_anonymous,
+                                false,
+                            );
+                        }
+                    }
+                    Err(join_err) => {
+                        remember_send_error(&mut last_error, join_err.into());
+                    }
+                }
+            }
         }
+    }
+
+    if !discovered_any {
+        let message = format!("could not discover a route for {}", plan.name);
+        emit_send_message(&plan.events, message.clone());
+        anyhow::bail!("{message}");
     }
 
     let error = last_error.unwrap_or_else(|| anyhow::anyhow!("no usable endpoint"));
@@ -1028,12 +1331,31 @@ async fn named_send_attempt(
     Err(error.context(message))
 }
 
-async fn send_candidate(
+async fn connect_candidate_session(
     candidate: &Candidate,
     plan: &NamedSendPlan,
-    archive: &peerline_transfer::Archive,
-    transfer_id: TransferId,
-) -> anyhow::Result<peerline_net::SentTransfer> {
+    transfer_plan: &TransferPlan,
+    speculative_prestart: bool,
+) -> anyhow::Result<WinningNamedSession> {
+    let descriptor = descriptor_for_plan(
+        &SendOptions {
+            endpoint: "127.0.0.1:0".parse().expect("static endpoint"),
+            name: Some(plan.name.clone()),
+            code: plan.code.clone(),
+            source_id: plan.source_id,
+            paths: Vec::new(),
+            compression: plan.compression,
+            events: None,
+        },
+        transfer_plan,
+    );
+    let spec = speculative_prestart.then(|| transfer_plan.clone());
+    if let Some(events) = &plan.events {
+        let _ = events.send(PeerlineEvent::StageChanged(TransferStage::Connecting(
+            candidate.route.connection_route(),
+        )));
+    }
+
     match candidate.route {
         RouteKind::LanDirect | RouteKind::PublicDirect => {
             let endpoint = candidate
@@ -1041,20 +1363,15 @@ async fn send_candidate(
                 .first()
                 .and_then(|address| parse_ip_endpoint(address))
                 .ok_or_else(|| anyhow::anyhow!("direct candidate missing socket endpoint"))?;
-            peerline_net::send_prebuilt_direct(
-                SendOptions {
-                    endpoint,
-                    name: Some(plan.name.clone()),
-                    code: plan.code.clone(),
-                    source_id: plan.source_id,
-                    paths: plan.paths.clone(),
-                    compression: plan.compression,
-                    events: plan.events.clone(),
-                },
-                archive,
-                transfer_id,
+            let session = connect_authenticated_direct(
+                endpoint,
+                Some(&plan.name),
+                &plan.code,
+                descriptor,
+                spec,
             )
-            .await
+            .await?;
+            Ok(WinningNamedSession::Direct(session))
         }
         RouteKind::PublicTunnel => {
             let endpoint = candidate
@@ -1062,21 +1379,15 @@ async fn send_candidate(
                 .first()
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("public tunnel candidate missing URL"))?;
-            peerline_net::send_prebuilt_public_tunnel(
-                SendOptions {
-                    endpoint: "127.0.0.1:0".parse().expect("static endpoint"),
-                    name: Some(plan.name.clone()),
-                    code: plan.code.clone(),
-                    source_id: plan.source_id,
-                    paths: plan.paths.clone(),
-                    compression: plan.compression,
-                    events: plan.events.clone(),
-                },
-                archive,
-                transfer_id,
+            let session = connect_authenticated_public_tunnel(
                 endpoint,
+                Some(&plan.name),
+                &plan.code,
+                descriptor,
+                spec,
             )
-            .await
+            .await?;
+            Ok(WinningNamedSession::Tunnel(session))
         }
         RouteKind::TorOnion => {
             let endpoint = candidate
@@ -1084,22 +1395,16 @@ async fn send_candidate(
                 .first()
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("Tor onion candidate missing URL"))?;
-            peerline_net::send_prebuilt_tor_onion(
-                SendOptions {
-                    endpoint: "127.0.0.1:0".parse().expect("static endpoint"),
-                    name: Some(plan.name.clone()),
-                    code: plan.code.clone(),
-                    source_id: plan.source_id,
-                    paths: plan.paths.clone(),
-                    compression: plan.compression,
-                    events: plan.events.clone(),
-                },
-                archive,
-                transfer_id,
+            let session = connect_authenticated_tor_onion(
                 endpoint,
                 plan.discovery.tor_socks_proxy,
+                Some(&plan.name),
+                &plan.code,
+                descriptor,
+                spec,
             )
-            .await
+            .await?;
+            Ok(WinningNamedSession::Tunnel(session))
         }
         RouteKind::I2p => {
             let endpoint = candidate
@@ -1107,22 +1412,16 @@ async fn send_candidate(
                 .first()
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("I2P candidate missing URL"))?;
-            peerline_net::send_prebuilt_i2p(
-                SendOptions {
-                    endpoint: "127.0.0.1:0".parse().expect("static endpoint"),
-                    name: Some(plan.name.clone()),
-                    code: plan.code.clone(),
-                    source_id: plan.source_id,
-                    paths: plan.paths.clone(),
-                    compression: plan.compression,
-                    events: plan.events.clone(),
-                },
-                archive,
-                transfer_id,
+            let session = connect_authenticated_i2p(
                 endpoint,
                 plan.discovery.i2p_sam,
+                Some(&plan.name),
+                &plan.code,
+                descriptor,
+                spec,
             )
-            .await
+            .await?;
+            Ok(WinningNamedSession::Tunnel(session))
         }
         RouteKind::Libp2pQuic
         | RouteKind::Libp2pDcutr
@@ -1138,24 +1437,21 @@ async fn send_candidate(
             if addresses.is_empty() {
                 anyhow::bail!("libp2p candidate missing multiaddr");
             }
-            peerline_net::send_prebuilt_libp2p(
-                Libp2pSendOptions {
-                    peer_id,
-                    addresses,
-                    name: plan.name.clone(),
-                    code: plan.code.clone(),
-                    source_id: plan.source_id,
-                    paths: plan.paths.clone(),
-                    compression: plan.compression,
-                    route: candidate.route.connection_route(),
-                    enable_upnp: plan.discovery.enable_upnp,
-                    webrtc_ice_servers: plan.discovery.webrtc_ice_servers.clone(),
-                    events: plan.events.clone(),
-                },
-                archive,
-                transfer_id,
-            )
-            .await
+            let opts = Libp2pSendOptions {
+                peer_id,
+                addresses,
+                name: plan.name.clone(),
+                code: plan.code.clone(),
+                source_id: plan.source_id,
+                paths: Vec::new(),
+                compression: plan.compression,
+                route: candidate.route.connection_route(),
+                enable_upnp: plan.discovery.enable_upnp,
+                webrtc_ice_servers: plan.discovery.webrtc_ice_servers.clone(),
+                events: plan.events.clone(),
+            };
+            let session = connect_authenticated_libp2p(&opts, descriptor, spec).await?;
+            Ok(WinningNamedSession::Libp2p(session))
         }
     }
 }
@@ -1624,6 +1920,7 @@ async fn wait_for_tor_onion_hostname(
 ) -> anyhow::Result<String> {
     let hostname_path = hidden_service_dir.join("hostname");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut poll_ms = 50u64;
     loop {
         if let Some(status) = child.try_wait()? {
             anyhow::bail!("Tor exited before publishing an onion hostname: {status}");
@@ -1643,7 +1940,8 @@ async fn wait_for_tor_onion_hostname(
         if tokio::time::Instant::now() >= deadline {
             anyhow::bail!("Tor did not create an onion hostname within 90 seconds");
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = (poll_ms * 2).min(200);
     }
 }
 
@@ -1687,32 +1985,33 @@ async fn wait_for_public_tunnel_url(
 ) -> anyhow::Result<String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     loop {
-        match url_rx.try_recv() {
-            Ok(url) => return Ok(url),
-            Err(mpsc::error::TryRecvError::Empty) => {}
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                anyhow::bail!("{} did not report a public URL", provider.label());
+        tokio::select! {
+            maybe_url = url_rx.recv() => {
+                match maybe_url {
+                    Some(url) => return Ok(url),
+                    None => anyhow::bail!("{} did not report a public URL", provider.label()),
+                }
             }
-        }
-
-        if let Some(status) = child.try_wait()? {
-            match tokio::time::timeout(Duration::from_secs(1), url_rx.recv()).await {
-                Ok(Some(url)) => return Ok(url),
-                Ok(None) | Err(_) => {
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if let Some(status) = child.try_wait()? {
+                    match tokio::time::timeout(Duration::from_millis(200), url_rx.recv()).await {
+                        Ok(Some(url)) => return Ok(url),
+                        Ok(None) | Err(_) => {
+                            anyhow::bail!(
+                                "{} exited before reporting a public URL: {status}",
+                                provider.label()
+                            );
+                        }
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
                     anyhow::bail!(
-                        "{} exited before reporting a public URL: {status}",
+                        "{} did not report a public URL within 45 seconds",
                         provider.label()
                     );
                 }
             }
         }
-        if tokio::time::Instant::now() >= deadline {
-            anyhow::bail!(
-                "{} did not report a public URL within 45 seconds",
-                provider.label()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 

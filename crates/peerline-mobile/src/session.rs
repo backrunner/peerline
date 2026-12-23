@@ -1,15 +1,17 @@
 use anyhow::{Context, Result, ensure};
 use peerline_core::{
     Compression, ConfigStore, DEFAULT_DIRECT_PORT, DEFAULT_DIRECT_PORT_WINDOW, HumanCode,
-    HumanName, PeerlineEvent, TransferId, TransferStage, direct_port_candidates, parse_ip_endpoint,
+    HumanName, NodeId, PeerlineEvent, TransferId, TransferStage, direct_port_candidates,
+    parse_ip_endpoint,
 };
 use peerline_net::{
-    RecvOptions, RendezvousConfig, SendOptions, addresses,
+    AuthenticatedStreamSession, RecvAuth, RecvOptions, RendezvousConfig, SendOptions, addresses,
+    connect_authenticated_direct, connect_authenticated_direct_probe, descriptor_for_plan,
     direct::{TransferError, TransferErrorKind, recv_once_bound_with_storage},
     rendezvous::{RendezvousRegistrationGuard, discover_peer_descriptors},
-    send_prebuilt_direct, send_prebuilt_direct_probe,
 };
 use peerline_rendezvous_model::{PeerDescriptor, RENDEZVOUS_DESCRIPTOR_PROTOCOL_VERSION};
+use peerline_transfer::TransferPlan;
 use serde::{Deserialize, Serialize};
 use std::{
     future::Future,
@@ -18,10 +20,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
+    task::JoinSet,
     time,
 };
+
+const MOBILE_ENDPOINT_STAGGER: Duration = Duration::from_millis(120);
 
 #[derive(Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
@@ -148,81 +153,208 @@ async fn send(
 ) -> Result<()> {
     ensure!(!paths.is_empty(), "Choose at least one file or folder");
     let code = HumanCode::parse(code.trim()).context("Invalid pairing code")?;
-    let target = target.trim();
+    let target = target.trim().to_string();
     let exact = target.parse::<SocketAddr>().is_ok();
-    let (name, endpoints) = if let Some(endpoint) = parse_ip_endpoint(target) {
-        ensure!(
-            endpoint.port() != 0 && !endpoint.ip().is_unspecified(),
-            "Enter the receiver's network address and port"
-        );
-        (None, vec![endpoint])
-    } else {
-        emit(Event::Stage {
-            stage: "discovering",
-        });
-        let name = HumanName::parse(target).context("Enter a Peerline name or IP address")?;
-        let config = RendezvousConfig::default();
-        ensure!(
-            config.is_available(),
-            "Name lookup is unavailable in this build. Enter the receiver's IP address."
-        );
-        let records = discover_peer_descriptors(&name, &code, &config).await?;
-        let endpoints = addresses::rendezvous_candidates(&records);
-        ensure!(
-            !endpoints.is_empty(),
-            "No reachable address for this name and code. Check the pairing details or enter the receiver's IP address."
-        );
-        (Some(name), endpoints)
-    };
-    emit(Event::Stage { stage: "preparing" });
     let compression = Compression::Auto;
-    let archive = tokio::task::spawn_blocking(move || {
-        peerline_transfer::archive::create_archive_checked(&paths, compression, || {
+
+    // Prepare the lightweight cut-through `TransferPlan` in parallel with discovery.
+    let plan_task = tokio::task::spawn_blocking(move || {
+        TransferPlan::prepare_checked(&paths, compression, || {
             ensure!(!*cancel.borrow(), "Transfer cancelled");
             Ok(())
         })
-    })
-    .await??;
+    });
+
+    let lookup_future = async {
+        if let Some(endpoint) = parse_ip_endpoint(&target) {
+            ensure!(
+                endpoint.port() != 0 && !endpoint.ip().is_unspecified(),
+                "Enter the receiver's network address and port"
+            );
+            Ok::<_, anyhow::Error>((None, vec![endpoint]))
+        } else {
+            emit(Event::Stage {
+                stage: "discovering",
+            });
+            let name = HumanName::parse(&target).context("Enter a Peerline name or IP address")?;
+            let config = RendezvousConfig::default();
+            ensure!(
+                config.is_available(),
+                "Name lookup is unavailable in this build. Enter the receiver's IP address."
+            );
+            let records = discover_peer_descriptors(&name, &code, &config).await?;
+            let endpoints = addresses::rendezvous_candidates(&records);
+            ensure!(
+                !endpoints.is_empty(),
+                "No reachable address for this name and code. Check the pairing details or enter the receiver's IP address."
+            );
+            Ok((Some(name), endpoints))
+        }
+    };
+
+    let (lookup_res, plan_res) = tokio::join!(lookup_future, plan_task);
+    let (name, endpoints) = lookup_res?;
+    let plan = plan_res??;
+
     let source_id = ConfigStore::new(identity).node_id()?;
     let transfer_id = TransferId::random();
-    let mut last_error = None;
-    let mut fatal_error = None;
-    for endpoint in endpoints {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let options = SendOptions {
-            endpoint,
-            name: name.clone(),
-            code: code.clone(),
+    let probe_ports = name.is_none() && !exact;
+
+    emit(Event::Stage {
+        stage: "connecting",
+    });
+    let session = race_mobile_direct_endpoints(
+        &endpoints,
+        probe_ports,
+        name.as_ref(),
+        &code,
+        source_id,
+        &plan,
+    )
+    .await?;
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    let descriptor = descriptor_for_plan(
+        &SendOptions {
+            endpoint: endpoints[0],
+            name,
+            code,
             source_id,
             paths: Vec::new(),
             compression,
-            events: Some(tx),
+            events: None,
+        },
+        &plan,
+    );
+    let events_opt = Some(tx);
+    let sent = observe(
+        session.transfer_plan(&plan, &events_opt, transfer_id, descriptor),
+        rx,
+        emit,
+    )
+    .await?;
+    emit(Event::Batch {
+        files: sent.files,
+        bytes: sent.bytes,
+    });
+    Ok(())
+}
+
+async fn race_mobile_direct_endpoints(
+    endpoints: &[SocketAddr],
+    probe_ports: bool,
+    name: Option<&HumanName>,
+    code: &HumanCode,
+    source_id: NodeId,
+    plan: &TransferPlan,
+) -> Result<AuthenticatedStreamSession<TcpStream>> {
+    let base_descriptor = descriptor_for_plan(
+        &SendOptions {
+            endpoint: endpoints[0],
+            name: name.cloned(),
+            code: code.clone(),
+            source_id,
+            paths: Vec::new(),
+            compression: plan.compression,
+            events: None,
+        },
+        plan,
+    );
+
+    if endpoints.len() == 1 {
+        return if probe_ports {
+            connect_authenticated_direct_probe(endpoints[0], name, code, base_descriptor).await
+        } else {
+            connect_authenticated_direct(
+                endpoints[0],
+                name,
+                code,
+                base_descriptor,
+                Some(plan.clone()),
+            )
+            .await
+        }
+        .context("No direct route available");
+    }
+
+    let mut join_set = JoinSet::new();
+    let mut next_idx = 0usize;
+    let mut in_flight = 0usize;
+    let mut last_error: Option<anyhow::Error> = None;
+    let mut fatal_error: Option<anyhow::Error> = None;
+
+    let spawn_dial =
+        |join_set: &mut JoinSet<anyhow::Result<AuthenticatedStreamSession<TcpStream>>>,
+         endpoint: SocketAddr,
+         is_first: bool| {
+            let n = name.cloned();
+            let c = code.clone();
+            let d = base_descriptor.clone();
+            let spec = is_first.then(|| plan.clone());
+            join_set.spawn(async move {
+                if probe_ports {
+                    connect_authenticated_direct_probe(endpoint, n.as_ref(), &c, d).await
+                } else {
+                    connect_authenticated_direct(endpoint, n.as_ref(), &c, d, spec).await
+                }
+            });
         };
-        let work = async {
-            if name.is_none() && !exact {
-                send_prebuilt_direct_probe(options, &archive, transfer_id).await
-            } else {
-                send_prebuilt_direct(options, &archive, transfer_id).await
+
+    spawn_dial(&mut join_set, endpoints[0], true);
+    next_idx += 1;
+    in_flight += 1;
+
+    loop {
+        if next_idx >= endpoints.len() && in_flight == 0 {
+            break;
+        }
+        let stagger = time::sleep(MOBILE_ENDPOINT_STAGGER);
+        tokio::pin!(stagger);
+
+        tokio::select! {
+            _ = &mut stagger, if next_idx < endpoints.len() => {
+                let ep = endpoints[next_idx];
+                next_idx += 1;
+                in_flight += 1;
+                spawn_dial(&mut join_set, ep, false);
             }
-        };
-        match observe(work, rx, emit).await {
-            Ok(sent) => {
-                emit(Event::Batch {
-                    files: sent.files,
-                    bytes: sent.bytes,
-                });
-                return Ok(());
+            Some(joined) = join_set.join_next(), if in_flight > 0 => {
+                in_flight -= 1;
+                match joined {
+                    Ok(Ok(session)) => {
+                        join_set.abort_all();
+                        return Ok(session);
+                    }
+                    Ok(Err(error))
+                        if error
+                            .downcast_ref::<TransferError>()
+                            .is_some_and(|e| e.kind() == TransferErrorKind::Fatal) =>
+                    {
+                        fatal_error.get_or_insert(error);
+                        if in_flight == 0 && next_idx < endpoints.len() {
+                            let ep = endpoints[next_idx];
+                            next_idx += 1;
+                            in_flight += 1;
+                            spawn_dial(&mut join_set, ep, false);
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        last_error = Some(error);
+                        if in_flight == 0 && next_idx < endpoints.len() {
+                            let ep = endpoints[next_idx];
+                            next_idx += 1;
+                            in_flight += 1;
+                            spawn_dial(&mut join_set, ep, false);
+                        }
+                    }
+                    Err(join_err) => {
+                        last_error = Some(join_err.into());
+                    }
+                }
             }
-            Err(error)
-                if error
-                    .downcast_ref::<TransferError>()
-                    .is_some_and(|e| e.kind() == TransferErrorKind::Fatal) =>
-            {
-                fatal_error.get_or_insert(error);
-            }
-            Err(error) => last_error = Some(error),
         }
     }
+
     Err(fatal_error
         .or(last_error)
         .context("No direct route available")?)
@@ -235,9 +367,10 @@ async fn listener() -> Result<(TcpListener, bool)> {
             use socket2::{Domain, Protocol, Socket, Type};
             let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
             socket.set_only_v6(false)?;
+            socket.set_tcp_nodelay(true)?;
             socket.set_nonblocking(true)?;
             socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port).into())?;
-            socket.listen(16)?;
+            socket.listen(32)?;
             TcpListener::from_std(socket.into())
         })();
         if let Ok(listener) = bound {
@@ -267,6 +400,7 @@ async fn receive(
     let bind = listener.local_addr()?;
     let name = HumanName::generate();
     let code = HumanCode::generate();
+    let auth = RecvAuth::prewarm(name.clone(), code.clone());
     let config = RendezvousConfig::default();
     let peer_id = libp2p_identity::PeerId::random().to_string();
     let mut addresses = advertised_addresses(bind, dual_stack);
@@ -310,6 +444,7 @@ async fn receive(
             destination: destination.clone(),
             overwrite: false,
             events: Some(tx),
+            auth: Some(auth.clone()),
         };
         let transfer = observe(
             recv_once_bound_with_storage(&listener, &options, &storage),

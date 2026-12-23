@@ -12,12 +12,14 @@ pub(super) async fn recv(args: RecvArgs) -> anyhow::Result<()> {
         println!("Offline Bluetooth LE; keep both devices nearby. Ctrl-C to stop.");
         std::io::stdout().flush()?;
         let (events, mut activity) = mpsc::unbounded_channel();
+        let auth = RecvAuth::prewarm(name.clone(), code.clone());
         let options = RecvOptions {
             name,
             code,
             destination: std::env::current_dir()?,
             overwrite: args.overwrite,
             events: Some(events),
+            auth: Some(auth),
             ..Default::default()
         };
         let idle = recv_idle_timeout(args.idle_timeout_minutes);
