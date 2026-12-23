@@ -19,6 +19,7 @@ const workspacePackageNames = [
   "peerline-cli",
   "peerline-core",
   "peerline-crypto",
+  "peerline-mobile",
   "peerline-net",
   "peerline-rendezvous-model",
   "peerline-testkit",

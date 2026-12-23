@@ -3,6 +3,7 @@ members = [
     "crates/peerline-cli",
     "crates/peerline-core",
     "crates/peerline-crypto",
+    "crates/peerline-mobile",
     "crates/peerline-net",
     "crates/peerline-rendezvous-model",
     "crates/peerline-testkit",

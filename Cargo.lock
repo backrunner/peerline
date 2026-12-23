@@ -4570,6 +4570,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "peerline-mobile"
+version = "0.1.1-beta.3"
+dependencies = [
+ "anyhow",
+ "libp2p-identity",
+ "peerline-core",
+ "peerline-net",
+ "peerline-rendezvous-model",
+ "peerline-transfer",
+ "serde",
+ "serde_json",
+ "socket2 0.6.5",
+ "tokio",
+]
+
+[[package]]
 name = "peerline-net"
 version = "0.1.1-beta.3"
 dependencies = [

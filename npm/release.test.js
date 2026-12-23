@@ -161,6 +161,7 @@ test("workspace package list covers every local crate in Cargo.lock", () => {
     "peerline-cli",
     "peerline-core",
     "peerline-crypto",
+    "peerline-mobile",
     "peerline-net",
     "peerline-rendezvous-model",
     "peerline-testkit",
