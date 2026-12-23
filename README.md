@@ -38,6 +38,10 @@ completion acknowledgement for TCP and BLE. Both peers must upgrade; older
 protocol versions are rejected explicitly. See the
 [compatibility policy and rejection behavior](docs/protocol-compatibility.md).
 
+## iPhone and iPad
+
+The native iOS app sends files and folders to a desktop running `peerline recv` and receives batches from `peerline send`. It uses the same Rust v4 transfer engine as the CLI. Pair with a name and code through HTTP rendezvous, or enter an IP address and code directly on a reachable network. Received files appear in the app’s Inbox and in Files. [Build and use the iOS app](ios/README.md).
+
 ## Install And Run
 
 Install it with Homebrew from the shared personal tap:
