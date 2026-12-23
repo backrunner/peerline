@@ -1,6 +1,6 @@
 use crate::{
     compression::resolved_compression_for_size,
-    scan::{SourceEntry, scan_sources_checked},
+    scan::{MetadataEntry, scan_metadata_checked},
 };
 use anyhow::Context;
 use peerline_core::{
@@ -12,30 +12,27 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::{
     fs,
-    io::{self, BufReader, BufWriter, Cursor, Read, Seek, Write},
+    io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{Arc, mpsc as std_mpsc},
 };
 use tempfile::NamedTempFile;
 use zstd::stream::write::Encoder as ZstdEncoder;
 
 const ARCHIVE_FILE_CHUNK_SIZE: usize = 64 * 1024;
+const FIRST_CUT_THROUGH_FILE_CHUNK_SIZE: usize = 16 * 1024;
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
+pub const INLINE_ARCHIVE_MAX_RAW_BYTES: u64 = 256 * 1024;
+const PLAN_SAMPLE_MAX_FILES: usize = 8;
+const PLAN_SAMPLE_SLICE_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArchiveFrame {
     Manifest(Manifest),
-    Directory {
-        path: PathBuf,
-    },
-    FileStart {
-        path: PathBuf,
-        size: u64,
-        blake3: [u8; 32],
-    },
-    FileChunk {
-        bytes: Vec<u8>,
-    },
-    FileEnd,
+    Directory { path: PathBuf },
+    FileStart { path: PathBuf, size: u64 },
+    FileChunk { bytes: Vec<u8> },
+    FileEnd { blake3: [u8; 32] },
 }
 
 #[derive(Debug)]
@@ -43,6 +40,9 @@ pub struct Archive {
     pub manifest: Manifest,
     pub compression: Compression,
     pub resource_id: ResourceId,
+    pub archive_blake3: [u8; 32],
+    pub raw_archive_bytes: u64,
+    pub files: usize,
     file: NamedTempFile,
     len: u64,
 }
@@ -68,15 +68,187 @@ impl Archive {
         len: u64,
     ) -> anyhow::Result<Self> {
         let mut file = NamedTempFile::new()?;
-        io::copy(&mut reader, file.as_file_mut())?;
-        file.as_file_mut().flush()?;
+        let mut hasher = blake3::Hasher::new();
+        {
+            let mut writer = HashingWriter {
+                writer: file.as_file_mut(),
+                hasher: &mut hasher,
+            };
+            io::copy(&mut reader, &mut writer)?;
+            writer.flush()?;
+        }
+        let archive_blake3 = *hasher.finalize().as_bytes();
+        let files = manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File)
+            .count();
         Ok(Self {
             manifest,
             compression,
             resource_id,
+            archive_blake3,
+            raw_archive_bytes: len,
+            files,
             file,
             len,
         })
+    }
+}
+
+/// Fast cut-through transfer plan prepared via `stat` metadata (and in-memory buffering
+/// for tiny inputs `<= 256 KiB`) so connection handshakes and first-batch streaming start
+/// immediately without pre-archiving multi-gigabyte inputs to temporary disk files.
+#[derive(Clone, Debug)]
+pub struct TransferPlan {
+    pub manifest: Manifest,
+    pub compression: Compression,
+    pub resource_id: ResourceId,
+    pub archive_bytes: Option<u64>,
+    pub raw_archive_bytes: u64,
+    pub files: usize,
+    payload: PlanPayload,
+}
+
+#[derive(Clone, Debug)]
+enum PlanPayload {
+    Inline {
+        bytes: Arc<[u8]>,
+        archive_blake3: [u8; 32],
+    },
+    CutThrough {
+        entries: Arc<[MetadataEntry]>,
+    },
+}
+
+impl TransferPlan {
+    pub fn prepare(paths: &[PathBuf], compression: Compression) -> anyhow::Result<Self> {
+        Self::prepare_checked(paths, compression, || Ok(()))
+    }
+
+    pub fn prepare_checked(
+        paths: &[PathBuf],
+        compression: Compression,
+        check: impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let entries = scan_metadata_checked(paths, &check)?;
+        let files = entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File)
+            .count();
+        let manifest_entries = entries
+            .iter()
+            .map(MetadataEntry::to_manifest_entry)
+            .collect::<Vec<_>>();
+        let mut manifest = Manifest::new(compression, manifest_entries);
+        let probe_raw_bytes = exact_raw_archive_len(&manifest, &entries, false)?;
+        let actual_compression = resolved_compression_for_size(compression, probe_raw_bytes);
+        manifest.compression = actual_compression;
+        manifest.id = deterministic_manifest_id(actual_compression, &manifest.entries);
+
+        let split_first_file_chunk = probe_raw_bytes > INLINE_ARCHIVE_MAX_RAW_BYTES;
+        let raw_archive_bytes = exact_raw_archive_len(&manifest, &entries, split_first_file_chunk)?;
+
+        if !split_first_file_chunk {
+            let mut encoded = Vec::with_capacity(raw_archive_bytes as usize);
+            let mut hasher = blake3::Hasher::new();
+            {
+                let mut output = HashingWriter {
+                    writer: &mut encoded,
+                    hasher: &mut hasher,
+                };
+                compress_raw_stream(
+                    actual_compression,
+                    &manifest,
+                    &entries,
+                    false,
+                    &mut output,
+                    &check,
+                )?;
+                output.flush()?;
+            }
+            let archive_blake3 = *hasher.finalize().as_bytes();
+            let archive_len = encoded.len() as u64;
+            return Ok(Self {
+                manifest,
+                compression: actual_compression,
+                resource_id: ResourceId::from_bytes(archive_blake3),
+                archive_bytes: Some(archive_len),
+                raw_archive_bytes,
+                files,
+                payload: PlanPayload::Inline {
+                    bytes: Arc::from(encoded),
+                    archive_blake3,
+                },
+            });
+        }
+
+        let resource_id =
+            sample_plan_resource_id(actual_compression, raw_archive_bytes, &entries, &check)?;
+        let archive_bytes = (actual_compression == Compression::None).then_some(raw_archive_bytes);
+
+        Ok(Self {
+            manifest,
+            compression: actual_compression,
+            resource_id,
+            archive_bytes,
+            raw_archive_bytes,
+            files,
+            payload: PlanPayload::CutThrough {
+                entries: Arc::from(entries),
+            },
+        })
+    }
+
+    pub fn is_inline(&self) -> bool {
+        matches!(self.payload, PlanPayload::Inline { .. })
+    }
+
+    pub fn inline_bytes(&self) -> Option<(&[u8], [u8; 32])> {
+        match &self.payload {
+            PlanPayload::Inline {
+                bytes,
+                archive_blake3,
+            } => Some((bytes.as_ref(), *archive_blake3)),
+            PlanPayload::CutThrough { .. } => None,
+        }
+    }
+
+    /// Stream the deterministic compressed archive bytes into `writer` in a single pass,
+    /// returning `(total_archive_bytes, archive_blake3)`.
+    pub fn stream_into(
+        &self,
+        writer: &mut dyn Write,
+        check: &impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<(u64, [u8; 32])> {
+        match &self.payload {
+            PlanPayload::Inline {
+                bytes,
+                archive_blake3,
+            } => {
+                check()?;
+                writer.write_all(bytes)?;
+                writer.flush()?;
+                Ok((bytes.len() as u64, *archive_blake3))
+            }
+            PlanPayload::CutThrough { entries } => {
+                let mut counter = CountingHashingWriter {
+                    writer,
+                    hasher: blake3::Hasher::new(),
+                    written: 0,
+                };
+                compress_raw_stream(
+                    self.compression,
+                    &self.manifest,
+                    entries,
+                    true,
+                    &mut counter,
+                    check,
+                )?;
+                counter.flush()?;
+                Ok((counter.written, *counter.hasher.finalize().as_bytes()))
+            }
+        }
     }
 }
 
@@ -84,43 +256,28 @@ pub fn create_archive(paths: &[PathBuf], compression: Compression) -> anyhow::Re
     create_archive_checked(paths, compression, || Ok(()))
 }
 
-/// A mobile caller may cancel while scanning sources or writing archive frames.
+/// Single-pass archive builder: scans only `stat` metadata first, then reads each file
+/// once while hashing, framing, and compressing simultaneously.
 pub fn create_archive_checked(
     paths: &[PathBuf],
     compression: Compression,
     check: impl Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<Archive> {
-    let sources = scan_sources_checked(paths, &check)?;
-    let manifest_entries = sources
+    let entries = scan_metadata_checked(paths, &check)?;
+    let files = entries
         .iter()
-        .map(|source| source.manifest_entry.clone())
+        .filter(|entry| entry.kind == EntryKind::File)
+        .count();
+    let manifest_entries = entries
+        .iter()
+        .map(MetadataEntry::to_manifest_entry)
         .collect::<Vec<_>>();
     let mut manifest = Manifest::new(compression, manifest_entries);
-    let mut actual_compression = resolved_compression_for_size(compression, manifest.total_bytes);
-    // Auto's historical threshold counts serialized framing too. Only tiny inputs
-    // need an exact count. Spill to disk for a tree with many empty entries.
-    let mut small_body = None;
-    if compression == Compression::Auto && actual_compression == Compression::None {
-        let mut body = tempfile::spooled_tempfile(1024);
-        write_archive_body(&mut body, &sources, &check)?;
-        let raw_len = archive_frame_len(&ArchiveFrame::Manifest(manifest.clone()))? as u64
-            + body.stream_position()?;
-        actual_compression = resolved_compression_for_size(compression, raw_len);
-        body.rewind()?;
-        small_body = Some(body);
-    }
+    let raw_archive_bytes = exact_raw_archive_len(&manifest, &entries, false)?;
+    let actual_compression = resolved_compression_for_size(compression, raw_archive_bytes);
     manifest.compression = actual_compression;
     manifest.id = deterministic_manifest_id(actual_compression, &manifest.entries);
-
-    let mut write_raw = |writer: &mut dyn Write| -> anyhow::Result<()> {
-        write_frame(&mut *writer, &ArchiveFrame::Manifest(manifest.clone()))?;
-        if let Some(body) = &mut small_body {
-            io::copy(body, writer)?;
-        } else {
-            write_archive_body(writer, &sources, &check)?;
-        }
-        Ok(())
-    };
+    let raw_archive_bytes = exact_raw_archive_len(&manifest, &entries, false)?;
 
     let mut file = NamedTempFile::new()?;
     let mut hasher = blake3::Hasher::new();
@@ -128,44 +285,211 @@ pub fn create_archive_checked(
         let mut output = BufWriter::with_capacity(
             256 * 1024,
             HashingWriter {
-                file: file.as_file_mut(),
+                writer: file.as_file_mut(),
                 hasher: &mut hasher,
             },
         );
-        match actual_compression {
-            Compression::None => write_raw(&mut output)?,
-            Compression::Zstd | Compression::Auto => {
-                let mut encoder = ZstdEncoder::new(&mut output, ZSTD_COMPRESSION_LEVEL)?;
-                write_raw(&mut encoder)?;
-                encoder.finish()?;
-            }
-            Compression::Lzma => {
-                let mut raw = tempfile::tempfile()?;
-                let mut writer = BufWriter::new(&mut raw);
-                write_raw(&mut writer)?;
-                writer.flush()?;
-                drop(writer);
-                raw.rewind()?;
-                lzma_rs::lzma_compress(&mut BufReader::new(raw), &mut output)?;
-            }
-        }
+        compress_raw_stream(
+            actual_compression,
+            &manifest,
+            &entries,
+            false,
+            &mut output,
+            &check,
+        )?;
         output.flush()?;
     }
-    let resource_id = ResourceId::from_bytes(*hasher.finalize().as_bytes());
+    let archive_blake3 = *hasher.finalize().as_bytes();
+    let resource_id = ResourceId::from_bytes(archive_blake3);
     let len = file.as_file().metadata()?.len();
 
     Ok(Archive {
         manifest,
         compression: actual_compression,
         resource_id,
+        archive_blake3,
+        raw_archive_bytes,
+        files,
         file,
         len,
     })
 }
 
+fn compress_raw_stream(
+    actual_compression: Compression,
+    manifest: &Manifest,
+    entries: &[MetadataEntry],
+    cut_through_first_flush: bool,
+    output: &mut dyn Write,
+    check: &impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match actual_compression {
+        Compression::None => {
+            write_frame(&mut *output, &ArchiveFrame::Manifest(manifest.clone()))?;
+            write_archive_body(output, entries, cut_through_first_flush, check)?;
+        }
+        Compression::Zstd | Compression::Auto => {
+            let mut encoder = ZstdEncoder::new(output, ZSTD_COMPRESSION_LEVEL)?;
+            write_frame(&mut encoder, &ArchiveFrame::Manifest(manifest.clone()))?;
+            write_archive_body(&mut encoder, entries, cut_through_first_flush, check)?;
+            encoder.finish()?;
+        }
+        Compression::Lzma => {
+            let (tx, rx) = std_mpsc::sync_channel::<io::Result<Vec<u8>>>(8);
+            let manifest_clone = manifest.clone();
+            let entries_vec = entries.to_vec();
+            let producer_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let producer_failed_bg = Arc::clone(&producer_failed);
+            let producer = std::thread::spawn(move || -> anyhow::Result<()> {
+                let mut pipe = ChannelPipeWriter::new(tx.clone());
+                let res = (|| -> anyhow::Result<()> {
+                    write_frame(&mut pipe, &ArchiveFrame::Manifest(manifest_clone))?;
+                    write_archive_body(&mut pipe, &entries_vec, cut_through_first_flush, &|| {
+                        Ok(())
+                    })?;
+                    pipe.flush()?;
+                    Ok(())
+                })();
+                if let Err(ref err) = res {
+                    let is_broken_pipe = err
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|io_err| io_err.kind() == io::ErrorKind::BrokenPipe);
+                    if !is_broken_pipe {
+                        producer_failed_bg.store(true, std::sync::atomic::Ordering::Release);
+                        let _ = tx.send(Err(io::Error::other(err.to_string())));
+                    }
+                }
+                res
+            });
+            let mut pipe_reader = BufReader::new(ChannelPipeReader::new(rx));
+            let mut cancel_error: Option<anyhow::Error> = None;
+            let compress_res = {
+                let mut checked_out = CheckedWriter {
+                    writer: output,
+                    check,
+                    cancel_error: &mut cancel_error,
+                };
+                let mut out_ref: &mut dyn Write = &mut checked_out;
+                lzma_rs::lzma_compress(&mut pipe_reader, &mut out_ref)
+            };
+            drop(pipe_reader);
+            let prod_res = match producer.join() {
+                Ok(res) => res,
+                Err(_) => anyhow::bail!("lzma archive stream producer panicked"),
+            };
+            if let Some(err) = cancel_error {
+                return Err(err);
+            }
+            if producer_failed.load(std::sync::atomic::Ordering::Acquire) {
+                prod_res?;
+                compress_res?;
+            } else {
+                compress_res?;
+                prod_res?;
+            }
+            check()?;
+        }
+    }
+    Ok(())
+}
+
+struct CheckedWriter<'a, F> {
+    writer: &'a mut dyn Write,
+    check: &'a F,
+    cancel_error: &'a mut Option<anyhow::Error>,
+}
+
+impl<F: Fn() -> anyhow::Result<()>> Write for CheckedWriter<'_, F> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Err(err) = (self.check)() {
+            let msg = err.to_string();
+            *self.cancel_error = Some(err);
+            return Err(io::Error::other(msg));
+        }
+        self.writer.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Err(err) = (self.check)() {
+            let msg = err.to_string();
+            *self.cancel_error = Some(err);
+            return Err(io::Error::other(msg));
+        }
+        self.writer.flush()
+    }
+}
+
+struct ChannelPipeWriter {
+    tx: std_mpsc::SyncSender<io::Result<Vec<u8>>>,
+    buf: Vec<u8>,
+}
+
+impl ChannelPipeWriter {
+    fn new(tx: std_mpsc::SyncSender<io::Result<Vec<u8>>>) -> Self {
+        Self {
+            tx,
+            buf: Vec::with_capacity(ARCHIVE_FILE_CHUNK_SIZE),
+        }
+    }
+}
+
+impl Write for ChannelPipeWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(bytes);
+        if self.buf.len() >= ARCHIVE_FILE_CHUNK_SIZE {
+            let chunk =
+                std::mem::replace(&mut self.buf, Vec::with_capacity(ARCHIVE_FILE_CHUNK_SIZE));
+            self.tx
+                .send(Ok(chunk))
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "lzma pipe closed"))?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            let chunk = std::mem::take(&mut self.buf);
+            self.tx
+                .send(Ok(chunk))
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "lzma pipe closed"))?;
+        }
+        Ok(())
+    }
+}
+
+struct ChannelPipeReader {
+    rx: std_mpsc::Receiver<io::Result<Vec<u8>>>,
+    current: Cursor<Vec<u8>>,
+}
+
+impl ChannelPipeReader {
+    fn new(rx: std_mpsc::Receiver<io::Result<Vec<u8>>>) -> Self {
+        Self {
+            rx,
+            current: Cursor::new(Vec::new()),
+        }
+    }
+}
+
+impl Read for ChannelPipeReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.current.read(out)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            match self.rx.recv() {
+                Ok(Ok(next)) => self.current = Cursor::new(next),
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Ok(0),
+            }
+        }
+    }
+}
+
 pub fn resource_id_for_reader(mut reader: impl Read) -> anyhow::Result<ResourceId> {
     let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0u8; 64 * 1024];
+    let mut buffer = vec![0u8; 256 * 1024];
     loop {
         let read = reader.read(&mut buffer)?;
         if read == 0 {
@@ -176,25 +500,44 @@ pub fn resource_id_for_reader(mut reader: impl Read) -> anyhow::Result<ResourceI
     Ok(ResourceId::from_bytes(*hasher.finalize().as_bytes()))
 }
 
-struct HashingWriter<'a> {
-    file: &'a mut fs::File,
+struct HashingWriter<'a, W: ?Sized> {
+    writer: &'a mut W,
     hasher: &'a mut blake3::Hasher,
 }
 
-impl Write for HashingWriter<'_> {
+impl<W: Write + ?Sized> Write for HashingWriter<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let n = self.file.write(bytes)?;
+        let n = self.writer.write(bytes)?;
         self.hasher.update(&bytes[..n]);
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        self.writer.flush()
+    }
+}
+
+struct CountingHashingWriter<'a> {
+    writer: &'a mut dyn Write,
+    hasher: blake3::Hasher,
+    written: u64,
+}
+
+impl Write for CountingHashingWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.writer.write(bytes)?;
+        self.hasher.update(&bytes[..n]);
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
     }
 }
 
 fn deterministic_manifest_id(compression: Compression, entries: &[ManifestEntry]) -> TransferId {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"peerline:manifest-id:v1");
+    hasher.update(b"peerline:manifest-id:v5");
     hasher.update(&[compression_tag(compression)]);
     for entry in entries {
         hasher.update(&[entry_kind_tag(entry.kind)]);
@@ -202,17 +545,64 @@ fn deterministic_manifest_id(compression: Compression, entries: &[ManifestEntry]
         hasher.update(&(path.len() as u64).to_be_bytes());
         hasher.update(path.as_bytes());
         hasher.update(&entry.size.to_be_bytes());
-        if let Some(hash) = entry.blake3 {
-            hasher.update(&[1]);
-            hasher.update(&hash);
-        } else {
-            hasher.update(&[0]);
-        }
     }
     let hash = hasher.finalize();
     let mut id = [0u8; 16];
     id.copy_from_slice(&hash.as_bytes()[..16]);
     TransferId::from_bytes(id)
+}
+
+fn sample_plan_resource_id(
+    compression: Compression,
+    raw_archive_bytes: u64,
+    entries: &[MetadataEntry],
+    check: &impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<ResourceId> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"peerline:stream-plan:v5");
+    hasher.update(&[compression_tag(compression)]);
+    hasher.update(&raw_archive_bytes.to_be_bytes());
+    for entry in entries {
+        hasher.update(&[entry_kind_tag(entry.kind)]);
+        let path = entry.relative_path.to_string_lossy();
+        hasher.update(&(path.len() as u64).to_be_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update(&entry.size.to_be_bytes());
+    }
+
+    let non_empty_files = entries
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::File && entry.size > 0)
+        .collect::<Vec<_>>();
+    let total = non_empty_files.len();
+    let mut sampled_indices = Vec::with_capacity(PLAN_SAMPLE_MAX_FILES);
+    if total <= PLAN_SAMPLE_MAX_FILES {
+        sampled_indices.extend(0..total);
+    } else {
+        for slot in 0..PLAN_SAMPLE_MAX_FILES {
+            sampled_indices.push(slot * (total - 1) / (PLAN_SAMPLE_MAX_FILES - 1));
+        }
+        sampled_indices.dedup();
+    }
+
+    let mut sample_buf = [0u8; PLAN_SAMPLE_SLICE_BYTES];
+    for index in sampled_indices {
+        check()?;
+        let entry = non_empty_files[index];
+        let mut file = fs::File::open(&entry.source_path)?;
+        let head_len = (entry.size as usize).min(PLAN_SAMPLE_SLICE_BYTES);
+        file.read_exact(&mut sample_buf[..head_len])?;
+        hasher.update(&(index as u64).to_be_bytes());
+        hasher.update(&sample_buf[..head_len]);
+        if entry.size > PLAN_SAMPLE_SLICE_BYTES as u64 {
+            let tail_offset = entry.size - PLAN_SAMPLE_SLICE_BYTES as u64;
+            file.seek(SeekFrom::Start(tail_offset))?;
+            file.read_exact(&mut sample_buf)?;
+            hasher.update(&sample_buf);
+        }
+    }
+
+    Ok(ResourceId::from_bytes(*hasher.finalize().as_bytes()))
 }
 
 fn compression_tag(compression: Compression) -> u8 {
@@ -231,56 +621,173 @@ fn entry_kind_tag(kind: EntryKind) -> u8 {
     }
 }
 
+fn exact_raw_archive_len(
+    manifest: &Manifest,
+    entries: &[MetadataEntry],
+    split_first_file_chunk: bool,
+) -> anyhow::Result<u64> {
+    let mut total = 4 + archive_frame_len(&ArchiveFrame::Manifest(manifest.clone()))? as u64;
+    let file_end_len = 4 + archive_frame_len(&ArchiveFrame::FileEnd { blake3: [0u8; 32] })? as u64;
+    let mut first_chunk_pending = split_first_file_chunk;
+
+    for entry in entries {
+        match entry.kind {
+            EntryKind::Directory => {
+                total += 4 + archive_frame_len(&ArchiveFrame::Directory {
+                    path: entry.relative_path.clone(),
+                })? as u64;
+            }
+            EntryKind::File => {
+                total += 4 + archive_frame_len(&ArchiveFrame::FileStart {
+                    path: entry.relative_path.clone(),
+                    size: entry.size,
+                })? as u64;
+                let mut remaining = entry.size;
+                if first_chunk_pending && remaining > 0 {
+                    let first_len = remaining.min(FIRST_CUT_THROUGH_FILE_CHUNK_SIZE as u64);
+                    total += file_chunk_wire_len(first_len as usize) as u64;
+                    remaining -= first_len;
+                    first_chunk_pending = false;
+                }
+                let full_chunks = remaining / ARCHIVE_FILE_CHUNK_SIZE as u64;
+                let rem = (remaining % ARCHIVE_FILE_CHUNK_SIZE as u64) as usize;
+                total += full_chunks * file_chunk_wire_len(ARCHIVE_FILE_CHUNK_SIZE) as u64;
+                if rem > 0 {
+                    total += file_chunk_wire_len(rem) as u64;
+                }
+                total += file_end_len;
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn file_chunk_wire_len(chunk_len: usize) -> usize {
+    4 + 1 + u64_varint_len(chunk_len as u64) + chunk_len
+}
+
+fn u64_varint_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+fn encode_u64_varint(mut value: u64, out: &mut [u8; 10]) -> usize {
+    let mut i = 0;
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out[i] = byte;
+        i += 1;
+        if value == 0 {
+            break;
+        }
+    }
+    i
+}
+
+/// Zero-allocation encoder for `ArchiveFrame::FileChunk { bytes }` (Postcard variant 3).
+fn write_file_chunk_frame(writer: &mut dyn Write, bytes: &[u8]) -> io::Result<()> {
+    let mut varint = [0u8; 10];
+    let vlen = encode_u64_varint(bytes.len() as u64, &mut varint);
+    let payload_len = (1 + vlen + bytes.len()) as u32;
+    let mut header = [0u8; 15];
+    header[..4].copy_from_slice(&payload_len.to_be_bytes());
+    header[4] = 0x03; // ArchiveFrame::FileChunk
+    header[5..5 + vlen].copy_from_slice(&varint[..vlen]);
+    writer.write_all(&header[..5 + vlen])?;
+    writer.write_all(bytes)?;
+    Ok(())
+}
+
 fn write_archive_body(
     writer: &mut dyn Write,
-    sources: &[SourceEntry],
+    entries: &[MetadataEntry],
+    cut_through_first_flush: bool,
     check: &impl Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    for source in sources {
+    let mut first_chunk_pending = cut_through_first_flush;
+    let mut buffer = vec![0u8; ARCHIVE_FILE_CHUNK_SIZE];
+
+    for entry in entries {
         check()?;
-        match source.manifest_entry.kind {
+        match entry.kind {
             EntryKind::Directory => {
                 write_frame(
                     &mut *writer,
                     &ArchiveFrame::Directory {
-                        path: source.relative_path.clone(),
+                        path: entry.relative_path.clone(),
                     },
                 )?;
             }
             EntryKind::File => {
-                let mut file = fs::File::open(&source.source_path)?;
-                let size = source.manifest_entry.size;
-                let hash = source
-                    .manifest_entry
-                    .blake3
-                    .ok_or_else(|| anyhow::anyhow!("file entry missing hash"))?;
+                let mut file = fs::File::open(&entry.source_path)?;
+                let expected_size = entry.size;
                 write_frame(
                     &mut *writer,
                     &ArchiveFrame::FileStart {
-                        path: source.relative_path.clone(),
-                        size,
-                        blake3: hash,
+                        path: entry.relative_path.clone(),
+                        size: expected_size,
                     },
                 )?;
-                let mut buffer = [0u8; ARCHIVE_FILE_CHUNK_SIZE];
+                let mut file_hasher = blake3::Hasher::new();
+                let mut bytes_read_total = 0u64;
                 loop {
                     check()?;
-                    let read = file.read(&mut buffer)?;
+                    let target_len = if first_chunk_pending {
+                        FIRST_CUT_THROUGH_FILE_CHUNK_SIZE
+                    } else {
+                        ARCHIVE_FILE_CHUNK_SIZE
+                    };
+                    let read = read_full_or_eof(&mut file, &mut buffer[..target_len])?;
                     if read == 0 {
                         break;
                     }
-                    write_frame(
-                        &mut *writer,
-                        &ArchiveFrame::FileChunk {
-                            bytes: buffer[..read].to_vec(),
-                        },
-                    )?;
+                    bytes_read_total += read as u64;
+                    anyhow::ensure!(
+                        bytes_read_total <= expected_size,
+                        "source file grew during transfer: {}",
+                        entry.source_path.display()
+                    );
+                    file_hasher.update(&buffer[..read]);
+                    write_file_chunk_frame(writer, &buffer[..read])?;
+                    if first_chunk_pending {
+                        first_chunk_pending = false;
+                        // Flush the initial 16 KiB block immediately so first-batch bytes
+                        // hit the wire without waiting for a full 128 KiB zstd block.
+                        writer.flush()?;
+                    }
                 }
-                write_frame(&mut *writer, &ArchiveFrame::FileEnd)?;
+                anyhow::ensure!(
+                    bytes_read_total == expected_size,
+                    "source file shrank during transfer: {}",
+                    entry.source_path.display()
+                );
+                let blake3 = *file_hasher.finalize().as_bytes();
+                write_frame(&mut *writer, &ArchiveFrame::FileEnd { blake3 })?;
             }
         }
     }
     Ok(())
+}
+
+fn read_full_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
 }
 
 pub fn unpack_archive(
@@ -309,19 +816,21 @@ pub fn unpack_archive_with_scratch<R: Read>(
     reader: R,
     overwrite: bool,
 ) -> anyhow::Result<Manifest> {
+    let buffered = BufReader::with_capacity(256 * 1024, reader);
     match compression {
-        Compression::None => unpack_raw_archive(destination, scratch, reader, overwrite),
+        Compression::None => unpack_raw_archive(destination, scratch, buffered, overwrite),
         Compression::Zstd | Compression::Auto => {
-            let decoder = zstd::stream::read::Decoder::new(reader)?;
+            let decoder = zstd::stream::read::Decoder::with_buffer(buffered)?;
             unpack_raw_archive(destination, scratch, decoder, overwrite)
         }
         Compression::Lzma => {
             fs::create_dir_all(scratch)?;
             let mut decoded = NamedTempFile::new_in(scratch)?;
             {
-                let mut input = io::BufReader::new(reader);
-                lzma_rs::lzma_decompress(&mut input, decoded.as_file_mut())?;
-                decoded.as_file_mut().flush()?;
+                let mut input = buffered;
+                let mut out = BufWriter::with_capacity(256 * 1024, decoded.as_file_mut());
+                lzma_rs::lzma_decompress(&mut input, &mut out)?;
+                out.flush()?;
             }
             unpack_raw_archive(destination, scratch, decoded.reopen()?, overwrite)
         }
@@ -342,6 +851,7 @@ fn unpack_raw_archive<R: Read>(
     };
     validate_manifest_entries(&manifest.entries)?;
     let mut remaining_entries = expected_manifest_entries(&manifest)?;
+    let mut verified_hashes: HashMap<PathBuf, [u8; 32]> = HashMap::new();
     let output_paths = legacy_windows_paths(&manifest.entries)?;
     let output_path = |wire: &Path| -> anyhow::Result<PathBuf> {
         safe_join_relative(
@@ -369,20 +879,21 @@ fn unpack_raw_archive<R: Read>(
                 }
                 fs::create_dir_all(output_path(&path)?)?;
             }
-            ArchiveFrame::FileStart { path, size, blake3 } => {
+            ArchiveFrame::FileStart { path, size } => {
                 if current_file.is_some() {
                     anyhow::bail!("nested file frame");
                 }
                 let entry = expected_manifest_entry(&remaining_entries, &path, EntryKind::File)?;
-                if entry.size != size || entry.blake3 != Some(blake3) {
+                if entry.size != size {
                     anyhow::bail!("file frame metadata mismatch for {}", path.display());
                 }
+                let manifest_hash = entry.blake3;
                 fs::create_dir_all(scratch)?;
                 current_file = Some(ActiveFile {
                     relative: path,
-                    temp_file: NamedTempFile::new_in(scratch)?,
+                    writer: BufWriter::with_capacity(256 * 1024, NamedTempFile::new_in(scratch)?),
                     expected_size: size,
-                    expected_hash: blake3,
+                    manifest_hash,
                     hasher: blake3::Hasher::new(),
                     bytes_written: 0,
                 });
@@ -391,7 +902,7 @@ fn unpack_raw_archive<R: Read>(
                 let Some(active) = current_file.as_mut() else {
                     anyhow::bail!("file chunk without file start");
                 };
-                active.temp_file.as_file_mut().write_all(&bytes)?;
+                active.writer.write_all(&bytes)?;
                 active.hasher.update(&bytes);
                 active.bytes_written += bytes.len() as u64;
                 if active.bytes_written > active.expected_size {
@@ -401,17 +912,27 @@ fn unpack_raw_archive<R: Read>(
                     );
                 }
             }
-            ArchiveFrame::FileEnd => {
-                let Some(mut active) = current_file.take() else {
+            ArchiveFrame::FileEnd { blake3 } => {
+                let Some(active) = current_file.take() else {
                     anyhow::bail!("file end without file start");
                 };
-                active.temp_file.as_file_mut().sync_all()?;
                 if active.bytes_written != active.expected_size {
                     anyhow::bail!("file size mismatch for {}", active.relative.display());
                 }
-                if *active.hasher.finalize().as_bytes() != active.expected_hash {
+                let actual_hash = *active.hasher.finalize().as_bytes();
+                if actual_hash != blake3 {
                     anyhow::bail!("file hash mismatch for {}", active.relative.display());
                 }
+                if let Some(expected_manifest_hash) = active.manifest_hash
+                    && expected_manifest_hash != blake3
+                {
+                    anyhow::bail!(
+                        "file frame metadata mismatch for {}",
+                        active.relative.display()
+                    );
+                }
+                let mut temp_file = active.writer.into_inner().map_err(|err| err.into_error())?;
+                temp_file.as_file_mut().sync_data()?;
                 let mut path = output_path(&active.relative)?;
                 if !overwrite {
                     path = non_overwriting_path(&path);
@@ -419,7 +940,7 @@ fn unpack_raw_archive<R: Read>(
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                active.temp_file.persist(&path)?;
+                temp_file.persist(&path)?;
                 if remaining_entries
                     .remove(active.relative.as_path())
                     .is_none()
@@ -429,6 +950,7 @@ fn unpack_raw_archive<R: Read>(
                         active.relative.display()
                     );
                 }
+                verified_hashes.insert(active.relative, blake3);
             }
         }
     }
@@ -446,17 +968,18 @@ fn unpack_raw_archive<R: Read>(
         anyhow::bail!("archive is missing manifest entries: {missing}");
     }
 
-    if !output_paths.is_empty() {
-        for entry in &mut manifest.entries {
-            if let Some(path) = output_paths.get(&entry.path) {
-                entry.path.clone_from(path);
-            }
+    for entry in &mut manifest.entries {
+        if let Some(hash) = verified_hashes.get(&entry.path) {
+            entry.blake3 = Some(*hash);
+        }
+        if let Some(path) = output_paths.get(&entry.path) {
+            entry.path.clone_from(path);
         }
     }
     Ok(manifest)
 }
 
-/// v4 senders serialize native paths. On POSIX, recognize a Windows tree only
+/// Senders serialize native paths. On POSIX, recognize a Windows tree only
 /// when every backslash-delimited child has an explicitly declared directory
 /// parent and the archive contains no POSIX hierarchy. Keep wire keys intact
 /// for matching frames and checking the original archive hash.
@@ -506,9 +1029,9 @@ fn archive_frame_len(frame: &ArchiveFrame) -> anyhow::Result<usize> {
 
 struct ActiveFile {
     relative: PathBuf,
-    temp_file: NamedTempFile,
+    writer: BufWriter<NamedTempFile>,
     expected_size: u64,
-    expected_hash: [u8; 32],
+    manifest_hash: Option<[u8; 32]>,
     hasher: blake3::Hasher,
     bytes_written: u64,
 }
@@ -517,20 +1040,11 @@ fn validate_manifest_entries(entries: &[ManifestEntry]) -> anyhow::Result<()> {
     for entry in entries {
         peerline_core::path::validate_relative_path(&entry.path)
             .with_context(|| format!("invalid manifest path {}", entry.path.display()))?;
-        match entry.kind {
-            EntryKind::File if entry.blake3.is_none() => {
-                anyhow::bail!(
-                    "file manifest entry missing hash for {}",
-                    entry.path.display()
-                )
-            }
-            EntryKind::Directory if entry.blake3.is_some() || entry.size != 0 => {
-                anyhow::bail!(
-                    "directory manifest entry must not carry file metadata for {}",
-                    entry.path.display()
-                )
-            }
-            _ => {}
+        if entry.kind == EntryKind::Directory && (entry.blake3.is_some() || entry.size != 0) {
+            anyhow::bail!(
+                "directory manifest entry must not carry file metadata for {}",
+                entry.path.display()
+            );
         }
     }
     Ok(())
@@ -597,7 +1111,21 @@ pub fn read_frame(mut reader: impl Read) -> anyhow::Result<Option<ArchiveFrame>>
     };
     reader.read_exact(&mut len[prefix..])?;
     let len = u32::from_be_bytes(len) as usize;
-    // Read ordinary file frames directly. Grow large manifest buffers as data arrives.
+    // Fast zero-copy path for `ArchiveFrame::FileChunk` (Postcard variant 3).
+    if len > 1 && len <= ARCHIVE_FILE_CHUNK_SIZE + 16 {
+        let mut raw = vec![0u8; len];
+        reader.read_exact(&mut raw)?;
+        if raw[0] == 0x03 {
+            let (chunk_len, rest) = postcard::take_from_bytes::<usize>(&raw[1..])?;
+            if rest.len() == chunk_len {
+                let header_len = raw.len() - chunk_len;
+                raw.drain(..header_len);
+                return Ok(Some(ArchiveFrame::FileChunk { bytes: raw }));
+            }
+        }
+        return Ok(Some(postcard::from_bytes(&raw)?));
+    }
+    // Grow large manifest buffers incrementally as data arrives.
     let mut payload = vec![0u8; len.min(ARCHIVE_FILE_CHUNK_SIZE + 16)];
     reader.read_exact(&mut payload)?;
     if payload.len() < len {
@@ -615,7 +1143,7 @@ mod tests {
     use std::io;
 
     #[test]
-    fn preparation_can_stop_while_hashing_a_file() {
+    fn preparation_can_stop_while_streaming_a_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("large.bin");
         fs::File::create(&path)
@@ -629,6 +1157,64 @@ mod tests {
             Ok(())
         });
         assert_eq!(result.unwrap_err().to_string(), "cancelled by sender");
+    }
+
+    #[test]
+    fn preparation_can_stop_while_streaming_lzma_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lzma_large.bin");
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, payload).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let result = create_archive_checked(&[path], Compression::Lzma, || {
+            checks.set(checks.get() + 1);
+            anyhow::ensure!(checks.get() < 5, "cancelled during lzma");
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "cancelled during lzma");
+    }
+
+    #[test]
+    fn exact_raw_archive_len_matches_serialized_bytes_and_cut_through_plan_roundtrips() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("tree");
+        let dst = temp.path().join("dst");
+        fs::create_dir_all(src.join("empty_dir")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("zero.bin"), b"").unwrap();
+        fs::write(src.join("small.txt"), b"hello cut-through").unwrap();
+        let big = (0..(512 * 1024 + 37))
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        fs::write(src.join("big.bin"), &big).unwrap();
+
+        for compression in [Compression::None, Compression::Zstd, Compression::Lzma] {
+            let plan = TransferPlan::prepare(std::slice::from_ref(&src), compression).unwrap();
+            assert!(!plan.is_inline());
+            let mut streamed = Vec::new();
+            let (written, hash) = plan.stream_into(&mut streamed, &|| Ok(())).unwrap();
+            assert_eq!(written, streamed.len() as u64);
+            assert_eq!(hash, *blake3::hash(&streamed).as_bytes());
+            if compression == Compression::None {
+                assert_eq!(plan.archive_bytes, Some(written));
+                assert_eq!(plan.raw_archive_bytes, written);
+            } else {
+                assert!(plan.archive_bytes.is_none());
+            }
+
+            let out_dir = dst.join(format!("{compression:?}"));
+            fs::create_dir_all(&out_dir).unwrap();
+            let manifest = unpack_archive(&out_dir, plan.compression, &streamed, false).unwrap();
+            assert_eq!(
+                manifest
+                    .entries
+                    .iter()
+                    .filter(|e| e.blake3.is_some())
+                    .count(),
+                3
+            );
+            assert_eq!(fs::read(out_dir.join("tree/big.bin")).unwrap(), big);
+        }
     }
 
     #[cfg(unix)]
@@ -782,49 +1368,6 @@ mod tests {
     }
 
     #[test]
-    fn streaming_writer_preserves_previous_archive_ids_for_resume() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("stable.bin");
-        // Generated with the pre-streaming archive writer and the locked codecs.
-        for (len, compression, expected) in [
-            (
-                800,
-                Compression::Auto,
-                "89ff61f13d6b92ab637b987d7771e371fbf25a7e5a11ce26d4817d483d189af9",
-            ),
-            (
-                950,
-                Compression::Auto,
-                "16bba6c88d269ba03a41840d88b2dbc8172d223c9da78b4459e4441d93fb6e45",
-            ),
-            (
-                262157,
-                Compression::Zstd,
-                "e5ae258d8d182ce70ddaaae530996c2adef6eb187165275195e23f91db49873d",
-            ),
-            (
-                262157,
-                Compression::None,
-                "2cbba8ddb927ca85f92edc50628b45763707ad124babb2530defdc5137c83438",
-            ),
-            (
-                262157,
-                Compression::Lzma,
-                "c7a3f66e1eb2116756f4e07fade0c2276fe075d2d5ecc37338acc191cd8a5f10",
-            ),
-        ] {
-            let bytes = (0..len).map(|i| (i % 193) as u8).collect::<Vec<_>>();
-            fs::write(&path, bytes).unwrap();
-            let archive = create_archive(std::slice::from_ref(&path), compression).unwrap();
-            assert_eq!(archive.resource_id.hex(), expected);
-            assert_eq!(
-                resource_id_for_reader(archive.reader().unwrap()).unwrap(),
-                archive.resource_id
-            );
-        }
-    }
-
-    #[test]
     fn archive_resource_id_is_stable_for_same_inputs() {
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("stable.txt");
@@ -835,6 +1378,10 @@ mod tests {
 
         assert_eq!(first.manifest.id, second.manifest.id);
         assert_eq!(first.resource_id, second.resource_id);
+        assert_eq!(
+            resource_id_for_reader(first.reader().unwrap()).unwrap(),
+            first.resource_id
+        );
     }
 
     #[test]
@@ -1025,7 +1572,6 @@ mod tests {
             &ArchiveFrame::FileStart {
                 path: PathBuf::from("file.txt"),
                 size: 5,
-                blake3: [2u8; 32],
             },
         )
         .unwrap();
@@ -1036,7 +1582,11 @@ mod tests {
             },
         )
         .unwrap();
-        write_frame(archive.as_file_mut(), &ArchiveFrame::FileEnd).unwrap();
+        write_frame(
+            archive.as_file_mut(),
+            &ArchiveFrame::FileEnd { blake3: [2u8; 32] },
+        )
+        .unwrap();
         archive.as_file_mut().flush().unwrap();
 
         assert!(

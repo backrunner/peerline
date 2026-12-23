@@ -1,6 +1,6 @@
 use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit,
-    aead::{Aead, Payload},
+    aead::{Aead, AeadInOut, Payload},
 };
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,8 @@ pub enum AeadError {
     #[error("decryption failed")]
     Decrypt,
 }
+
+pub const AEAD_TAG_LEN: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedChunk {
@@ -41,28 +43,41 @@ impl ChunkAead {
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<EncryptedChunk, AeadError> {
+        let mut ciphertext = Vec::with_capacity(plaintext.len() + AEAD_TAG_LEN);
+        ciphertext.extend_from_slice(plaintext);
+        self.encrypt_in_place(sequence, aad, &mut ciphertext, 0)?;
+        Ok(EncryptedChunk {
+            sequence,
+            ciphertext,
+        })
+    }
+
+    /// Encrypt `buffer[payload_offset..]` in place and append the 16-byte authentication tag.
+    pub fn encrypt_in_place(
+        &mut self,
+        sequence: u64,
+        aad: &[u8],
+        buffer: &mut Vec<u8>,
+        payload_offset: usize,
+    ) -> Result<(), AeadError> {
         let (mut message_key, next_chain_key) = self.derive_next(sequence);
         let cipher = ChaCha20Poly1305::new(&message_key.into());
         let nonce = self.nonce(sequence);
-        let ciphertext = match cipher.encrypt(
+        let tag = match cipher.encrypt_inout_detached(
             &nonce.into(),
-            Payload {
-                msg: plaintext,
-                aad,
-            },
+            aad,
+            (&mut buffer[payload_offset..]).into(),
         ) {
-            Ok(ciphertext) => ciphertext,
+            Ok(tag) => tag,
             Err(_) => {
                 message_key.zeroize();
                 return Err(AeadError::Encrypt);
             }
         };
+        buffer.extend_from_slice(tag.as_slice());
         message_key.zeroize();
         self.advance(next_chain_key);
-        Ok(EncryptedChunk {
-            sequence,
-            ciphertext,
-        })
+        Ok(())
     }
 
     pub fn decrypt(&mut self, aad: &[u8], chunk: &EncryptedChunk) -> Result<Vec<u8>, AeadError> {
@@ -85,6 +100,39 @@ impl ChunkAead {
         message_key.zeroize();
         self.advance(next_chain_key);
         Ok(plaintext)
+    }
+
+    /// Decrypt `ciphertext_and_tag` in place and strip the trailing 16-byte authentication tag.
+    pub fn decrypt_in_place(
+        &mut self,
+        sequence: u64,
+        aad: &[u8],
+        ciphertext_and_tag: &mut Vec<u8>,
+    ) -> Result<(), AeadError> {
+        if ciphertext_and_tag.len() < AEAD_TAG_LEN {
+            return Err(AeadError::Decrypt);
+        }
+        let (mut message_key, next_chain_key) = self.derive_next(sequence);
+        let cipher = ChaCha20Poly1305::new(&message_key.into());
+        let nonce = self.nonce(sequence);
+        let msg_len = ciphertext_and_tag.len() - AEAD_TAG_LEN;
+        let (msg, tag_slice) = ciphertext_and_tag.split_at_mut(msg_len);
+        let tag_bytes: [u8; AEAD_TAG_LEN] = (&*tag_slice).try_into().map_err(|_| {
+            message_key.zeroize();
+            AeadError::Decrypt
+        })?;
+        let tag = chacha20poly1305::Tag::from(tag_bytes);
+        if cipher
+            .decrypt_inout_detached(&nonce.into(), aad, msg.into(), &tag)
+            .is_err()
+        {
+            message_key.zeroize();
+            return Err(AeadError::Decrypt);
+        }
+        ciphertext_and_tag.truncate(msg_len);
+        message_key.zeroize();
+        self.advance(next_chain_key);
+        Ok(())
     }
 
     fn nonce(&self, sequence: u64) -> [u8; 12] {

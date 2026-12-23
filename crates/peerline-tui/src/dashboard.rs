@@ -245,6 +245,7 @@ impl Dashboard {
                 let progress = Some((bytes_done, bytes_total));
                 let active = self.active_transfer == Some(id);
                 if let Some(row) = self.transfer_mut(id) {
+                    row.bytes = bytes_total;
                     row.progress = progress;
                     // Receivers can go straight from reading the manifest to byte events.
                     if matches!(row.stage, TransferStage::ReceivingManifest) {
