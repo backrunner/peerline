@@ -87,7 +87,7 @@ peerline setup
 
 `peerline doctor` prints the current platform, Peerline config path, package manager detection, and dependency status. Use `peerline doctor --json` for machine-readable output.
 
-`peerline setup` opens an interactive terminal checklist for missing dependencies, with install actions for macOS Homebrew, common Linux package managers, and Windows Chocolatey. Run `peerline setup --no-tui` to print the same plan without the interactive UI.
+`peerline setup` opens an interactive terminal checklist for missing dependencies, with install actions for macOS Homebrew, common Linux package managers, and Windows Chocolatey. It selects the first check that needs attention. Use the arrow keys to select a check, `PgUp`/`PgDn` to read longer instructions, and `Enter` to review the steps. Each executable command asks for confirmation. Press `r` to refresh, or run `peerline setup --no-tui` to print the plan.
 
 Tor is optional, but installing the `tor` command gives Peerline onion routes when direct and relay paths are blocked. I2P is also optional: Peerline reuses an existing SAM bridge at `127.0.0.1:7656` when available, or may start an installed `i2pd`/`i2prouter` command for a receive session, but it does not edit or manage I2P router configuration. pkarr/mainline discovery is built into Peerline; there is no separate `bt` or `mainline` binary to install.
 
@@ -99,7 +99,7 @@ Start a receiver:
 peerline recv
 ```
 
-The receiver prints values like:
+The receive dashboard shows the pairing name, code, and destination directory. Share the name and code privately with the sender. To use plain text, run `peerline recv --no-tui`. Example output follows.
 
 ```text
 peerline recv
@@ -197,6 +197,21 @@ checkpoint, and later sessions clean up partials older than 24 hours.
 Extraction publishes each verified file separately. If extraction is interrupted
 after some files have appeared, a retry with default overwrite settings can create
 numbered copies of those files.
+
+### Terminal controls
+
+In an interactive terminal, `send` and `recv` show archive progress, average speed and estimated time remaining when enough data is available. Resumed bytes are excluded from the speed estimate. After the last byte, wait for confirmation from the receiver.
+
+| Key | Action |
+| --- | --- |
+| `?` or `F1` | Show shortcuts. `Esc` closes help. |
+| `c` | Show or hide the code. It starts hidden on the sender and visible on the receiver. |
+| `Tab` | Switch between activity and recent transfers. |
+| `↑` / `↓` or `k` / `j` | Scroll a line. `PgUp` / `PgDn` scroll a page. |
+| `Home` / `End` | Jump to the top or bottom. `End` resumes live activity. |
+| `v` | Expand messages and show additional network logs in activity. |
+| `r` | Retry a failed send when prompted. |
+| `q` or `Ctrl+C` | Quit. `Esc` also quits when help is closed. |
 
 ### Optional clipboard copy
 
