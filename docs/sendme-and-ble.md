@@ -60,7 +60,7 @@ GATT ordering and acknowledgements provide stream ordering; Peerline's existing
 framing, protocol version, authenticated chunk sequence and content hashes
 protect the transfer. The application completion ACK, not a GATT write response,
 determines transfer success. That ACK is authenticated with the receiver's
-session key in protocol version 4; forged plaintext ACKs are rejected. Both
+session key in protocol version 5; forged plaintext ACKs are rejected. Both
 Peerline peers must use this protocol version.
 
 The peripheral binds the active stream to the first central's native client ID.

@@ -1,6 +1,6 @@
 # Peerline for iPhone and iPad
 
-The SwiftUI app supports iOS and iPadOS 17 and later. The Rust library shares pairing, encryption, archive verification, completion acknowledgement and resumable transfers with the protocol v4 CLI. A compatible desktop release is `0.1.1-beta.3`.
+The SwiftUI app supports iOS and iPadOS 17 and later. The Rust library shares pairing, encryption, archive verification, completion acknowledgement and resumable transfers with the protocol v5 CLI.
 
 ## Transfer files
 
@@ -43,4 +43,4 @@ python3 ios/tests/interop.py --device <simulator-uuid> --cli /path/to/peerline
 
 The harness uses a separate simulator bundle ID for its test files. It drives the Files picker and the SwiftUI app, checks directory trees and SHA-256 hashes in both directions, exercises incorrect codes, and relaunches the sender and receiver during separate transfers to verify checkpoint reuse. Name lookup defaults to a local fixture. Pass `--name-service <url>` to use an actual compatible service. For a CLI in a VM, `--cli` can point to a wrapper. Use `--work-parent` for a shared folder, `--peer-host` for the VM address and `--only testDirectRoundTrip` for an IP transfer across that link.
 
-Protocol v4 encodes native archive paths. When a Windows sender supplies backslash-separated paths and explicitly declares each parent directory, the receiver reconstructs that tree. A POSIX batch containing a directory named `a` and a separate top-level file literally named `a\b` can have the same encoding. Sending those two items in separate batches preserves the literal filename.
+Protocol v5 encodes native archive paths. When a Windows sender supplies backslash-separated paths and explicitly declares each parent directory, the receiver reconstructs that tree. A POSIX batch containing a directory named `a` and a separate top-level file literally named `a\b` can have the same encoding. Sending those two items in separate batches preserves the literal filename.

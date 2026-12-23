@@ -23,24 +23,23 @@ Peerline has two roles:
 
 For named transfers, the receiver publishes a short-lived descriptor keyed by the shared name and code. Peerline publishes that descriptor to multiple backends at once: a compact raw-binary pkarr announcement on the mainline DHT, the HTTP rendezvous service, and libp2p discovery records. The pkarr payload is budgeted to keep the signed DNS packet under 1000 bytes and retains the highest-value endpoints first when space is tight.
 
-On send, Peerline does a fast pkarr/mainline probe, queries HTTP rendezvous in parallel, and keeps gathering descriptors from Kademlia, optional libp2p Rendezvous peers, and mDNS for a short grace window when that can improve route diversity. Direct TCP and other non-relay routes are preferred ahead of relay fallback, and Tor/I2P candidates are delayed when another usable route already exists.
+On send, Peerline launches HTTP rendezvous, pkarr/mainline, Kademlia, optional libp2p Rendezvous peers, and mDNS in parallel, streaming discovered routes immediately into a staggered Happy Eyeballs connection racer while additional fallback routes continue arriving in the background. Direct TCP and other non-relay routes are preferred ahead of relay fallback, and Tor/I2P candidates are delayed when another usable route already exists.
 
 The built-in official rendezvous endpoint follows the release channel: alpha builds use `https://alpha.rendezvous.peerline.pwp.sh`, beta builds use `https://beta.rendezvous.peerline.pwp.sh`, and stable builds use `https://rendezvous.peerline.pwp.sh`. Official endpoints are mTLS-protected; official release assets can embed the client identity, while source builds can set `PEERLINE_RENDEZVOUS_CLIENT_IDENTITY_PATH` or `PEERLINE_RENDEZVOUS_CLIENT_IDENTITY_PEM` to a PEM bundle with the client certificate and private key. Set `PEERLINE_RENDEZVOUS_URLS` / `PEERLINE_RENDEZVOUS_URL` to point at another compatible rendezvous service. Use `PEERLINE_RENDEZVOUS_TOKEN` only when the rendezvous service expects a shared secret.
 
 For direct transfers, the sender can skip discovery and dial an IP address or `host:port` directly. This is useful on the same network, over VPNs, or whenever the receiver already knows which address the sender should use. If you only provide an IP, Peerline probes the default direct window `43117-43121`.
 
-During a transfer, Peerline scans the requested paths into a manifest, preserves directories with safe relative paths, compresses when useful, and streams the archive to the receiver. The receiver verifies file sizes and BLAKE3 hashes before writing files into the current directory. Existing files are kept by default; conflicting names receive a non-overwriting suffix unless `--overwrite` is used.
+During a transfer, Peerline performs a fast metadata scan into a manifest, preserves directories with safe relative paths, and streams compressed or raw archive chunks cut-through to the receiver in a single pass. The receiver verifies file sizes, per-file BLAKE3 hashes, and the full archive BLAKE3 digest before publishing files into the current directory. Existing files are kept by default; conflicting names receive a non-overwriting suffix unless `--overwrite` is used.
 
-The secure session combines the shared code with OPAQUE PAKE, X25519, ML-KEM, HKDF, ratcheted message keys, and ChaCha20-Poly1305. Discovery and Peerline transport routes can vary, but file contents stay encrypted by Peerline itself. The optional AirDrop compatibility receiver described below uses AirDrop's separate HTTPS protocol.
+The secure session combines the shared code with prewarmed OPAQUE PAKE, X25519, ML-KEM, HKDF, ratcheted message keys, and ChaCha20-Poly1305. Discovery and Peerline transport routes can vary, but file contents stay encrypted by Peerline itself. The optional AirDrop compatibility receiver described below uses AirDrop's separate HTTPS protocol.
 
-This revision uses Peerline protocol version 4, including an authenticated
-completion acknowledgement for TCP and BLE. Both peers must upgrade; older
+This revision uses Peerline protocol version 5, including cut-through streaming archives, prefix-verified resume checkpoints, full-duplex libp2p streaming, and authenticated completion acknowledgements across transports. Both peers must upgrade; older
 protocol versions are rejected explicitly. See the
 [compatibility policy and rejection behavior](docs/protocol-compatibility.md).
 
 ## iPhone and iPad
 
-The native iOS app sends files and folders to a desktop running `peerline recv` and receives batches from `peerline send`. It uses the same Rust v4 transfer engine as the CLI. Pair with a name and code through HTTP rendezvous, or enter an IP address and code directly on a reachable network. Received files appear in the app’s Inbox and in Files. [Build and use the iOS app](ios/README.md).
+The native iOS app sends files and folders to a desktop running `peerline recv` and receives batches from `peerline send`. It uses the same Rust v5 transfer engine as the CLI. Pair with a name and code through HTTP rendezvous, or enter an IP address and code directly on a reachable network. Received files appear in the app’s Inbox and in Files. [Build and use the iOS app](ios/README.md).
 
 ## Install And Run
 
@@ -189,13 +188,12 @@ details. Peerline uses the saved sender identity and the archive's BLAKE3 hash
 to find the matching checkpoint in `.peerline-resume`. A sender restart rebuilds
 the archive and seeks to the offset advertised by the receiver.
 
-Each active sender route can prefetch eight 64 KiB chunks. The receiver can
-fill one 1 MiB batch while another is written to disk. When those buffers fill,
+Each active sender route ramps encrypted chunks from 16 KiB (for low-latency first-batch delivery) up to 512 KiB across a 16-chunk pipeline. The receiver decouples network reads from double-buffered 2 MiB disk batches. When those buffers fill,
 the transfer waits for disk I/O. The receiver checkpoints the first chunk, then
 after 8 MiB or on the next chunk after five seconds, and again at the end.
-Only synchronized data with a published checkpoint
-counts toward resume. On retry, the receiver discards any uncommitted tail and
-verifies the full archive before extraction. Completed transfers clear their
+Only synchronized data with a published prefix-verified checkpoint
+counts toward resume. On retry, the receiver discards any uncommitted tail,
+verifies the saved prefix and full archive BLAKE3 hash before extraction, and resets cleanly to offset zero if source files changed in place. Completed transfers clear their
 checkpoint, and later sessions clean up partials older than 24 hours.
 
 Extraction publishes each verified file separately. If extraction is interrupted
