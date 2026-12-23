@@ -5,50 +5,62 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["desktop"]
+desktop = [
+    "dep:bytes", "dep:flate2", "dep:http-body-util", "dep:hyper",
+    "dep:plist", "dep:async-trait", "dep:crab_nat", "dep:default-net",
+    "dep:futures", "dep:hmac", "dep:igd-next", "dep:libp2p",
+    "dep:libp2p-webrtc", "dep:pkarr", "dep:sha2", "dep:sha1",
+    "dep:thiserror", "dep:tokio-socks", "dep:tokio-tungstenite", "dep:ble-peripheral-rust",
+    "dep:btleplug", "dep:uuid", "dep:dbus", "dep:hyper-util",
+    "dep:libc", "dep:rcgen", "dep:socket2", "dep:tokio-rustls",
+]
+
 [dependencies]
-bytes = "1.12.1"
-flate2 = "1.1.11"
-http-body-util = "0.1.5"
-hyper = { version = "1.12.0", features = ["server", "http1"] }
-plist = "1.10.3"
+bytes = { version = "1.12.1", optional = true }
+flate2 = { version = "1.1.11", optional = true }
+http-body-util = { version = "0.1.5", optional = true }
+hyper = { version = "1.12.0", features = ["server", "http1"], optional = true }
+plist = { version = "1.10.3", optional = true }
 
 anyhow.workspace = true
-async-trait.workspace = true
+async-trait = { workspace = true, optional = true }
 base64.workspace = true
 blake3.workspace = true
-crab_nat.workspace = true
-default-net.workspace = true
-futures.workspace = true
-hmac.workspace = true
+crab_nat = { workspace = true, optional = true }
+default-net = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
 if-addrs = { workspace = true, features = ["link-local"] }
-igd-next.workspace = true
-libp2p.workspace = true
-libp2p-webrtc.workspace = true
+igd-next = { workspace = true, optional = true }
+libp2p = { workspace = true, optional = true }
+libp2p-webrtc = { workspace = true, optional = true }
 local-ip-address.workspace = true
 rand.workspace = true
 peerline-core = { path = "../peerline-core" }
 peerline-crypto = { path = "../peerline-crypto" }
 peerline-rendezvous-model = { path = "../peerline-rendezvous-model" }
 peerline-transfer = { path = "../peerline-transfer" }
-pkarr.workspace = true
+pkarr = { workspace = true, optional = true }
 postcard.workspace = true
 reqwest.workspace = true
 same-file = "1.0.6"
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-sha1.workspace = true
-thiserror.workspace = true
+sha2 = { workspace = true, optional = true }
+sha1 = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
 tokio.workspace = true
-tokio-socks.workspace = true
-tokio-tungstenite.workspace = true
+tokio-socks = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
 tracing.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
-ble-peripheral-rust.workspace = true
-btleplug.workspace = true
-uuid.workspace = true
+ble-peripheral-rust = { workspace = true, optional = true }
+btleplug = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 mainline = "8"
@@ -56,11 +68,11 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-dbus = { version = "0.9.12", features = ["vendored"] }
+dbus = { version = "0.9.12", features = ["vendored"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-hyper-util = { version = "0.1.21", features = ["tokio", "server"] }
-libc = "0.2.191"
-rcgen = "0.14.10"
-socket2 = { version = "0.6.5", features = ["all"] }
-tokio-rustls = "0.26.6"
+hyper-util = { version = "0.1.21", features = ["tokio", "server"], optional = true }
+libc = { version = "0.2.191", optional = true }
+rcgen = { version = "0.14.10", optional = true }
+socket2 = { version = "0.6.5", features = ["all"], optional = true }
+tokio-rustls = { version = "0.26.6", optional = true }

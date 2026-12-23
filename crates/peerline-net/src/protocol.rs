@@ -1,4 +1,4 @@
-use peerline_core::{Compression, HumanName, LookupKey, TransferDescriptor};
+use peerline_core::{Compression, HumanName, TransferDescriptor};
 use peerline_crypto::{ChunkAead, ClientHello, ClientKem, EncryptedChunk, ServerHello, Transcript};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -7,6 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub(crate) const PROTOCOL_VERSION: u16 = 4;
 pub(crate) const MAX_FRAME: usize = 64 * 1024 * 1024;
 pub(crate) const SECURE_AAD: &[u8] = b"peerline:secure-frame:v1";
+#[cfg(feature = "desktop")]
 pub(crate) const LIBP2P_TRANSFER_PROTOCOL: &str = "/peerline/transfer/1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -158,9 +159,10 @@ pub(crate) fn direct_transcript_for_route(
     }
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn libp2p_transcript(
     name: &HumanName,
-    lookup_key: &LookupKey,
+    lookup_key: &peerline_core::LookupKey,
     receiver_peer_id: &str,
     route_label: &str,
 ) -> Transcript {
