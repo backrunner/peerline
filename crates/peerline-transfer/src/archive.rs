@@ -1,6 +1,6 @@
 use crate::{
     compression::resolved_compression_for_size,
-    scan::{SourceEntry, scan_sources},
+    scan::{SourceEntry, scan_sources_checked},
 };
 use anyhow::Context;
 use peerline_core::{
@@ -81,7 +81,16 @@ impl Archive {
 }
 
 pub fn create_archive(paths: &[PathBuf], compression: Compression) -> anyhow::Result<Archive> {
-    let sources = scan_sources(paths)?;
+    create_archive_checked(paths, compression, || Ok(()))
+}
+
+/// A mobile caller may cancel while scanning sources or writing archive frames.
+pub fn create_archive_checked(
+    paths: &[PathBuf],
+    compression: Compression,
+    check: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<Archive> {
+    let sources = scan_sources_checked(paths, &check)?;
     let manifest_entries = sources
         .iter()
         .map(|source| source.manifest_entry.clone())
@@ -93,7 +102,7 @@ pub fn create_archive(paths: &[PathBuf], compression: Compression) -> anyhow::Re
     let mut small_body = None;
     if compression == Compression::Auto && actual_compression == Compression::None {
         let mut body = tempfile::spooled_tempfile(1024);
-        write_archive_body(&mut body, &sources)?;
+        write_archive_body(&mut body, &sources, &check)?;
         let raw_len = archive_frame_len(&ArchiveFrame::Manifest(manifest.clone()))? as u64
             + body.stream_position()?;
         actual_compression = resolved_compression_for_size(compression, raw_len);
@@ -108,7 +117,7 @@ pub fn create_archive(paths: &[PathBuf], compression: Compression) -> anyhow::Re
         if let Some(body) = &mut small_body {
             io::copy(body, writer)?;
         } else {
-            write_archive_body(writer, &sources)?;
+            write_archive_body(writer, &sources, &check)?;
         }
         Ok(())
     };
@@ -222,8 +231,13 @@ fn entry_kind_tag(kind: EntryKind) -> u8 {
     }
 }
 
-fn write_archive_body(writer: &mut dyn Write, sources: &[SourceEntry]) -> anyhow::Result<()> {
+fn write_archive_body(
+    writer: &mut dyn Write,
+    sources: &[SourceEntry],
+    check: &impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     for source in sources {
+        check()?;
         match source.manifest_entry.kind {
             EntryKind::Directory => {
                 write_frame(
@@ -250,6 +264,7 @@ fn write_archive_body(writer: &mut dyn Write, sources: &[SourceEntry]) -> anyhow
                 )?;
                 let mut buffer = [0u8; ARCHIVE_FILE_CHUNK_SIZE];
                 loop {
+                    check()?;
                     let read = file.read(&mut buffer)?;
                     if read == 0 {
                         break;
@@ -283,38 +298,58 @@ pub fn unpack_archive_from_reader<R: Read>(
     reader: R,
     overwrite: bool,
 ) -> anyhow::Result<Manifest> {
+    unpack_archive_with_scratch(destination, destination, compression, reader, overwrite)
+}
+
+/// Keep unverified files in a private directory on the destination filesystem.
+pub fn unpack_archive_with_scratch<R: Read>(
+    destination: &Path,
+    scratch: &Path,
+    compression: Compression,
+    reader: R,
+    overwrite: bool,
+) -> anyhow::Result<Manifest> {
     match compression {
-        Compression::None => unpack_raw_archive(destination, reader, overwrite),
+        Compression::None => unpack_raw_archive(destination, scratch, reader, overwrite),
         Compression::Zstd | Compression::Auto => {
             let decoder = zstd::stream::read::Decoder::new(reader)?;
-            unpack_raw_archive(destination, decoder, overwrite)
+            unpack_raw_archive(destination, scratch, decoder, overwrite)
         }
         Compression::Lzma => {
-            fs::create_dir_all(destination)?;
-            let mut decoded = NamedTempFile::new_in(destination)?;
+            fs::create_dir_all(scratch)?;
+            let mut decoded = NamedTempFile::new_in(scratch)?;
             {
                 let mut input = io::BufReader::new(reader);
                 lzma_rs::lzma_decompress(&mut input, decoded.as_file_mut())?;
                 decoded.as_file_mut().flush()?;
             }
-            unpack_raw_archive(destination, decoded.reopen()?, overwrite)
+            unpack_raw_archive(destination, scratch, decoded.reopen()?, overwrite)
         }
     }
 }
 
 fn unpack_raw_archive<R: Read>(
     destination: &Path,
+    scratch: &Path,
     mut reader: R,
     overwrite: bool,
 ) -> anyhow::Result<Manifest> {
     let first = read_frame(&mut reader)?
         .ok_or_else(|| anyhow::anyhow!("archive does not contain a manifest"))?;
-    let manifest = match first {
+    let mut manifest = match first {
         ArchiveFrame::Manifest(manifest) => manifest,
         _ => anyhow::bail!("archive must start with a manifest"),
     };
     validate_manifest_entries(&manifest.entries)?;
     let mut remaining_entries = expected_manifest_entries(&manifest)?;
+    let output_paths = legacy_windows_paths(&manifest.entries)?;
+    let output_path = |wire: &Path| -> anyhow::Result<PathBuf> {
+        safe_join_relative(
+            destination,
+            output_paths.get(wire).map_or(wire, PathBuf::as_path),
+        )
+        .with_context(|| format!("invalid output path {}", wire.display()))
+    };
 
     let mut current_file: Option<ActiveFile> = None;
     while let Some(frame) = read_frame(&mut reader)? {
@@ -332,9 +367,7 @@ fn unpack_raw_archive<R: Read>(
                         path.display()
                     );
                 }
-                let path = safe_join_relative(destination, &path)
-                    .with_context(|| format!("invalid directory path {}", path.display()))?;
-                fs::create_dir_all(path)?;
+                fs::create_dir_all(output_path(&path)?)?;
             }
             ArchiveFrame::FileStart { path, size, blake3 } => {
                 if current_file.is_some() {
@@ -344,10 +377,10 @@ fn unpack_raw_archive<R: Read>(
                 if entry.size != size || entry.blake3 != Some(blake3) {
                     anyhow::bail!("file frame metadata mismatch for {}", path.display());
                 }
-                fs::create_dir_all(destination)?;
+                fs::create_dir_all(scratch)?;
                 current_file = Some(ActiveFile {
                     relative: path,
-                    temp_file: NamedTempFile::new_in(destination)?,
+                    temp_file: NamedTempFile::new_in(scratch)?,
                     expected_size: size,
                     expected_hash: blake3,
                     hasher: blake3::Hasher::new(),
@@ -379,8 +412,7 @@ fn unpack_raw_archive<R: Read>(
                 if *active.hasher.finalize().as_bytes() != active.expected_hash {
                     anyhow::bail!("file hash mismatch for {}", active.relative.display());
                 }
-                let mut path = safe_join_relative(destination, &active.relative)
-                    .with_context(|| format!("invalid file path {}", active.relative.display()))?;
+                let mut path = output_path(&active.relative)?;
                 if !overwrite {
                     path = non_overwriting_path(&path);
                 }
@@ -414,7 +446,58 @@ fn unpack_raw_archive<R: Read>(
         anyhow::bail!("archive is missing manifest entries: {missing}");
     }
 
+    if !output_paths.is_empty() {
+        for entry in &mut manifest.entries {
+            if let Some(path) = output_paths.get(&entry.path) {
+                entry.path.clone_from(path);
+            }
+        }
+    }
     Ok(manifest)
+}
+
+/// v4 senders serialize native paths. On POSIX, recognize a Windows tree only
+/// when every backslash-delimited child has an explicitly declared directory
+/// parent and the archive contains no POSIX hierarchy. Keep wire keys intact
+/// for matching frames and checking the original archive hash.
+fn legacy_windows_paths(entries: &[ManifestEntry]) -> anyhow::Result<HashMap<PathBuf, PathBuf>> {
+    let mut paths = HashMap::new();
+    if cfg!(windows) {
+        return Ok(paths);
+    }
+    let mut children = Vec::new();
+    for entry in entries {
+        let Some(name) = entry.path.to_str() else {
+            return Ok(paths);
+        };
+        if name.contains('/') {
+            return Ok(paths);
+        }
+        if let Some((parent, _)) = name.rsplit_once('\\') {
+            children.push((name, parent));
+        }
+    }
+    if children.is_empty() {
+        return Ok(paths);
+    }
+    let directories: std::collections::HashSet<_> = entries
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::Directory)
+        .map(|entry| entry.path.as_path())
+        .collect();
+    if !children
+        .iter()
+        .all(|(_, parent)| directories.contains(Path::new(parent)))
+    {
+        return Ok(paths);
+    }
+    for (wire, _) in children {
+        let local = PathBuf::from(wire.replace('\\', "/"));
+        peerline_core::path::validate_relative_path(&local)
+            .with_context(|| format!("invalid Windows manifest path {wire}"))?;
+        paths.insert(PathBuf::from(wire), local);
+    }
+    Ok(paths)
 }
 
 fn archive_frame_len(frame: &ArchiveFrame) -> anyhow::Result<usize> {
@@ -530,6 +613,69 @@ pub fn read_frame(mut reader: impl Read) -> anyhow::Result<Option<ArchiveFrame>>
 mod tests {
     use super::*;
     use std::io;
+
+    #[test]
+    fn preparation_can_stop_while_hashing_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.bin");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(16 * 1024 * 1024)
+            .unwrap();
+        let checks = std::cell::Cell::new(0);
+        let result = create_archive_checked(&[path], Compression::Auto, || {
+            checks.set(checks.get() + 1);
+            anyhow::ensure!(checks.get() < 4, "cancelled by sender");
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "cancelled by sender");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_tree_extracts_hierarchically_without_rewriting_the_wire() {
+        let entries = ["tree", r"tree\child", r"tree\child\empty"].map(ManifestEntry::directory);
+        let manifest = Manifest::new(Compression::None, entries.to_vec());
+        let mut archive = Vec::new();
+        write_frame(&mut archive, &ArchiveFrame::Manifest(manifest)).unwrap();
+        for entry in entries {
+            write_frame(&mut archive, &ArchiveFrame::Directory { path: entry.path }).unwrap();
+        }
+        let output = tempfile::tempdir().unwrap();
+        let decoded =
+            unpack_archive_from_reader(output.path(), Compression::None, &archive[..], false)
+                .unwrap();
+        assert!(output.path().join("tree/child/empty").is_dir());
+        assert_eq!(decoded.entries[2].path, Path::new("tree/child/empty"));
+        assert_eq!(output.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_literal_backslashes_and_checks_converted_paths() {
+        let literal = ManifestEntry::directory(r"a\b");
+        assert!(
+            legacy_windows_paths(std::slice::from_ref(&literal))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            legacy_windows_paths(&[
+                ManifestEntry::directory("a"),
+                literal,
+                ManifestEntry::directory("a/c")
+            ])
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            legacy_windows_paths(&[
+                ManifestEntry::directory("a"),
+                ManifestEntry::directory(r"a\..")
+            ])
+            .is_err()
+        );
+    }
 
     struct ChunkedReader<R> {
         inner: R,
