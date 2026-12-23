@@ -1,4 +1,4 @@
-"""Interrupt transfers in both directions and read the negotiated v4 retry offset."""
+"""Interrupt transfers in both directions and read the negotiated v5 retry offset."""
 import json
 import os
 from pathlib import Path
@@ -58,10 +58,10 @@ class Forwarder:
                     while data := src.recv(65536):
                         if from_receiver and self.offset is None:
                             prefix.extend(data)
-                            # First v4 ServerIntro: u32 frame length, postcard enum,
+                            # First v5 ServerIntro: u32 frame length, postcard enum,
                             # version and unsigned LEB128 resume_offset.
                             if len(prefix) >= 7 and len(prefix) >= 4 + int.from_bytes(prefix[:4], "big"):
-                                if prefix[4:6] != bytes((1, 4)):
+                                if prefix[4:6] != bytes((1, 5)):
                                     raise ValueError("Unexpected receiver intro")
                                 offset = 0
                                 for index, byte in enumerate(prefix[6:16]):
