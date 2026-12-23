@@ -1,9 +1,8 @@
 use peerline_core::{NodeId, ResourceId, TransferDescriptor};
-use peerline_transfer::resource_id_for_reader;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -11,8 +10,9 @@ use std::{
 
 pub(crate) const PARTIAL_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
-// One batch on disk's blocking worker and one filling from the network.
-const BATCH_BYTES: usize = 1024 * 1024;
+// Double-buffered 2 MiB disk write batches keep sequential write syscalls large while
+// network frames stream in parallel.
+const BATCH_BYTES: usize = 2 * 1024 * 1024;
 const CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -21,6 +21,8 @@ pub(crate) struct ResumeState {
     path: PathBuf,
     metadata_path: PathBuf,
     pub(crate) offset: u64,
+    pub(crate) resume_blake3: Option<[u8; 32]>,
+    hasher: blake3::Hasher,
     file: Option<Arc<PartialFile>>,
     buffer: Vec<u8>,
     pending: Option<tokio::task::JoinHandle<anyhow::Result<Vec<u8>>>>,
@@ -39,10 +41,12 @@ struct PartialFile {
 struct PartialMetadata {
     source_id: NodeId,
     resource_id: ResourceId,
-    archive_bytes: u64,
+    archive_bytes: Option<u64>,
+    raw_archive_bytes: u64,
     logical_bytes: u64,
     files: usize,
     received_bytes: u64,
+    prefix_blake3: [u8; 32],
     updated_at_unix: u64,
 }
 
@@ -54,11 +58,13 @@ pub(crate) fn resume_state(
     let dir = partial_dir(destination, descriptor.source_id, descriptor.resource_id);
     let path = dir.join("archive.part");
     let metadata_path = dir.join("metadata.json");
-    let offset = checkpoint_offset(&path, &metadata_path, descriptor)?;
+    let (offset, resume_blake3, hasher) = verified_checkpoint(&path, &metadata_path, descriptor)?;
     Ok(ResumeState {
         path,
         metadata_path,
         offset,
+        resume_blake3,
+        hasher,
         file: None,
         buffer: Vec::new(),
         pending: None,
@@ -76,7 +82,9 @@ fn checkpoint_offset(
         return Ok(0);
     };
     if !metadata_matches(&metadata, descriptor)
-        || metadata.received_bytes > descriptor.archive_bytes
+        || descriptor
+            .archive_bytes
+            .is_some_and(|expected| metadata.received_bytes > expected)
     {
         return Ok(0);
     }
@@ -86,6 +94,51 @@ fn checkpoint_offset(
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(e.into()),
     }
+}
+
+fn verified_checkpoint(
+    path: &Path,
+    metadata_path: &Path,
+    descriptor: &TransferDescriptor,
+) -> anyhow::Result<(u64, Option<[u8; 32]>, blake3::Hasher)> {
+    let Some(metadata) = read_metadata(metadata_path)? else {
+        return Ok((0, None, blake3::Hasher::new()));
+    };
+    if !metadata_matches(&metadata, descriptor)
+        || descriptor
+            .archive_bytes
+            .is_some_and(|expected| metadata.received_bytes > expected)
+    {
+        return Ok((0, None, blake3::Hasher::new()));
+    }
+    let file_len = match fs::metadata(path) {
+        Ok(info) => info.len(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok((0, None, blake3::Hasher::new()));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if file_len < metadata.received_bytes || metadata.received_bytes == 0 {
+        return Ok((0, None, blake3::Hasher::new()));
+    }
+
+    let mut file = fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut remaining = metadata.received_bytes;
+    let mut buf = vec![0u8; 256 * 1024];
+    while remaining > 0 {
+        let to_read = (buf.len() as u64).min(remaining) as usize;
+        if file.read_exact(&mut buf[..to_read]).is_err() {
+            return Ok((0, None, blake3::Hasher::new()));
+        }
+        hasher.update(&buf[..to_read]);
+        remaining -= to_read as u64;
+    }
+    let actual_prefix = *hasher.finalize().as_bytes();
+    if actual_prefix != metadata.prefix_blake3 {
+        return Ok((0, None, blake3::Hasher::new()));
+    }
+    Ok((metadata.received_bytes, Some(actual_prefix), hasher))
 }
 
 fn lock_partial(dir: &Path) -> anyhow::Result<fs::File> {
@@ -107,14 +160,37 @@ fn lock_partial(dir: &Path) -> anyhow::Result<fs::File> {
 }
 
 impl ResumeState {
-    fn open_writer(&mut self, descriptor: &TransferDescriptor) -> anyhow::Result<()> {
+    pub(crate) async fn reset_to_zero(&mut self) -> anyhow::Result<()> {
+        let spare = self.wait_for_write().await?;
+        self.buffer = spare;
+        self.buffer.clear();
+        self.offset = 0;
+        self.resume_blake3 = None;
+        self.hasher = blake3::Hasher::new();
+        self.last_checkpoint = Instant::now();
+        self.last_checkpoint_offset = 0;
+        if let Some(file) = self.file.as_ref() {
+            unlink_if_present(&self.metadata_path)?;
+            file.archive.set_len(0)?;
+            (&file.archive).seek(io::SeekFrom::Start(0))?;
+        }
+        Ok(())
+    }
+
+    fn open_writer(
+        &mut self,
+        descriptor: &TransferDescriptor,
+        ignore_existing_checkpoint: bool,
+    ) -> anyhow::Result<()> {
         let dir = self.path.parent().expect("partial directory");
         fs::create_dir_all(dir)?;
         let lease = lock_partial(dir)?;
-        anyhow::ensure!(
-            checkpoint_offset(&self.path, &self.metadata_path, descriptor)? == self.offset,
-            "partial archive changed during handshake"
-        );
+        if !ignore_existing_checkpoint {
+            anyhow::ensure!(
+                checkpoint_offset(&self.path, &self.metadata_path, descriptor)? == self.offset,
+                "partial archive changed during handshake"
+            );
+        }
         let mut archive = fs::File::options()
             .read(true)
             .write(true)
@@ -148,13 +224,20 @@ impl ResumeState {
         let mut buffer = std::mem::replace(&mut self.buffer, spare);
         let file = Arc::clone(self.file.as_ref().expect("open partial"));
         let metadata_path = self.metadata_path.clone();
+        let prefix_blake3 = if checkpoint {
+            *self.hasher.finalize().as_bytes()
+        } else {
+            [0u8; 32]
+        };
         let metadata = PartialMetadata {
             source_id: descriptor.source_id,
             resource_id: descriptor.resource_id,
             archive_bytes: descriptor.archive_bytes,
+            raw_archive_bytes: descriptor.raw_archive_bytes,
             logical_bytes: descriptor.logical_bytes,
             files: descriptor.files,
             received_bytes: self.offset,
+            prefix_blake3,
             updated_at_unix: now_unix()?,
         };
         self.pending = Some(tokio::task::spawn_blocking(move || {
@@ -177,15 +260,34 @@ impl ResumeState {
 pub(crate) async fn append_chunk(
     state: &mut ResumeState,
     descriptor: &TransferDescriptor,
-    mut bytes: &[u8],
+    bytes: &[u8],
 ) -> anyhow::Result<u64> {
-    anyhow::ensure!(
-        bytes.len() as u64 <= descriptor.archive_bytes - state.offset,
-        "received more archive bytes than expected"
-    );
+    append_chunk_inner(state, descriptor, bytes, false).await
+}
+
+pub(crate) async fn append_chunk_after_reset(
+    state: &mut ResumeState,
+    descriptor: &TransferDescriptor,
+    bytes: &[u8],
+) -> anyhow::Result<u64> {
+    append_chunk_inner(state, descriptor, bytes, true).await
+}
+
+async fn append_chunk_inner(
+    state: &mut ResumeState,
+    descriptor: &TransferDescriptor,
+    mut bytes: &[u8],
+    ignore_existing_checkpoint: bool,
+) -> anyhow::Result<u64> {
+    if let Some(expected_total) = descriptor.archive_bytes {
+        anyhow::ensure!(
+            bytes.len() as u64 <= expected_total - state.offset,
+            "received more archive bytes than expected"
+        );
+    }
     let mut first = state.file.is_none();
     if first {
-        state.open_writer(descriptor)?;
+        state.open_writer(descriptor, ignore_existing_checkpoint)?;
     }
     while !bytes.is_empty() {
         let n = bytes.len().min(BATCH_BYTES - state.buffer.len());
@@ -195,11 +297,16 @@ pub(crate) async fn append_chunk(
                 .min(BATCH_BYTES);
             state.buffer.reserve_exact(capacity - state.buffer.len());
         }
-        state.buffer.extend_from_slice(&bytes[..n]);
+        let slice = &bytes[..n];
+        state.buffer.extend_from_slice(slice);
+        state.hasher.update(slice);
         bytes = &bytes[n..];
         state.offset += n as u64;
+        let reached_exact_end = descriptor
+            .archive_bytes
+            .is_some_and(|expected| state.offset == expected);
         let checkpoint = first
-            || state.offset == descriptor.archive_bytes
+            || reached_exact_end
             || state.offset - state.last_checkpoint_offset >= CHECKPOINT_BYTES
             || state.last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL;
         if checkpoint || state.buffer.len() == BATCH_BYTES {
@@ -214,16 +321,39 @@ pub(crate) async fn append_chunk(
     Ok(state.offset)
 }
 
+pub(crate) async fn flush_partial(
+    state: &mut ResumeState,
+    descriptor: &TransferDescriptor,
+) -> anyhow::Result<()> {
+    if state.file.is_none() {
+        return Ok(());
+    }
+    if state.offset > 0 && (!state.buffer.is_empty() || state.offset > state.last_checkpoint_offset)
+    {
+        state.write_batch(descriptor, true).await?;
+    }
+    state.buffer = state.wait_for_write().await?;
+    Ok(())
+}
+
 pub(crate) async fn complete_partial(
     state: &mut ResumeState,
     descriptor: &TransferDescriptor,
+    expected_archive_bytes: u64,
+    expected_archive_blake3: [u8; 32],
 ) -> anyhow::Result<fs::File> {
     anyhow::ensure!(
-        state.offset == descriptor.archive_bytes,
+        state.offset == expected_archive_bytes,
         "partial archive size mismatch"
     );
+    if let Some(desc_bytes) = descriptor.archive_bytes {
+        anyhow::ensure!(
+            desc_bytes == expected_archive_bytes,
+            "partial archive size mismatch"
+        );
+    }
     if state.file.is_none() {
-        state.open_writer(descriptor)?;
+        state.open_writer(descriptor, false)?;
     }
     if !state.buffer.is_empty() {
         state.write_batch(descriptor, true).await?;
@@ -231,10 +361,10 @@ pub(crate) async fn complete_partial(
     state.wait_for_write().await?;
     let mut file = fs::File::open(&state.path)?;
     anyhow::ensure!(
-        file.metadata()?.len() == descriptor.archive_bytes,
+        file.metadata()?.len() == expected_archive_bytes,
         "partial archive size mismatch"
     );
-    if resource_id_for_reader(&mut file)? != descriptor.resource_id {
+    if *state.hasher.finalize().as_bytes() != expected_archive_blake3 {
         drop(file);
         remove_partial(state)?;
         anyhow::bail!("partial archive hash mismatch");
@@ -298,6 +428,7 @@ fn metadata_matches(metadata: &PartialMetadata, descriptor: &TransferDescriptor)
     metadata.source_id == descriptor.source_id
         && metadata.resource_id == descriptor.resource_id
         && metadata.archive_bytes == descriptor.archive_bytes
+        && metadata.raw_archive_bytes == descriptor.raw_archive_bytes
         && metadata.logical_bytes == descriptor.logical_bytes
         && metadata.files == descriptor.files
 }
@@ -367,33 +498,38 @@ mod tests {
         TransferDescriptor {
             source_id,
             resource_id: archive.resource_id,
-            archive_bytes: archive.len(),
+            archive_bytes: Some(archive.len()),
+            raw_archive_bytes: archive.raw_archive_bytes,
             logical_bytes: archive.manifest.total_bytes,
-            files: archive
-                .manifest
-                .entries
-                .iter()
-                .filter(|entry| entry.blake3.is_some())
-                .count(),
+            files: archive.files,
             compression: archive.compression,
         }
     }
 
     #[tokio::test]
     async fn resume_state_reuses_existing_partial_for_same_source_and_resource() {
+        use std::io::Read;
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("source.txt");
         fs::write(&src, "hello peerline").unwrap();
         let archive =
             create_archive(std::slice::from_ref(&src), peerline_core::Compression::None).unwrap();
         let descriptor = descriptor_for_archive(&archive, NodeId::random());
+        let mut bytes = Vec::new();
+        archive.reader().unwrap().read_to_end(&mut bytes).unwrap();
 
         let mut first = resume_state(temp.path(), &descriptor).unwrap();
         assert_eq!(first.offset, 0);
-        append_chunk(&mut first, &descriptor, b"abc").await.unwrap();
+        append_chunk(&mut first, &descriptor, &bytes[..3])
+            .await
+            .unwrap();
 
         let second = resume_state(temp.path(), &descriptor).unwrap();
         assert_eq!(second.offset, 3);
+        assert_eq!(
+            second.resume_blake3,
+            Some(*blake3::hash(&bytes[..3]).as_bytes())
+        );
         assert_eq!(second.path, first.path);
         assert_eq!(second.metadata_path, first.metadata_path);
     }
@@ -472,11 +608,16 @@ mod tests {
             .await
             .unwrap();
         let mut restored = Vec::new();
-        complete_partial(&mut retry, &descriptor)
-            .await
-            .unwrap()
-            .read_to_end(&mut restored)
-            .unwrap();
+        complete_partial(
+            &mut retry,
+            &descriptor,
+            archive.len(),
+            archive.archive_blake3,
+        )
+        .await
+        .unwrap()
+        .read_to_end(&mut restored)
+        .unwrap();
         assert_eq!(restored, bytes);
     }
 
@@ -505,7 +646,16 @@ mod tests {
         append_chunk(&mut state, &descriptor, &bytes[7..])
             .await
             .unwrap();
-        assert!(complete_partial(&mut state, &descriptor).await.is_err());
+        assert!(
+            complete_partial(
+                &mut state,
+                &descriptor,
+                archive.len(),
+                archive.archive_blake3
+            )
+            .await
+            .is_err()
+        );
         drop(state);
         fs::remove_dir(temp_metadata).unwrap();
 
@@ -514,7 +664,14 @@ mod tests {
         append_chunk(&mut retry, &descriptor, &bytes[7..])
             .await
             .unwrap();
-        complete_partial(&mut retry, &descriptor).await.unwrap();
+        complete_partial(
+            &mut retry,
+            &descriptor,
+            archive.len(),
+            archive.archive_blake3,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -551,9 +708,11 @@ mod tests {
             source_id: descriptor.source_id,
             resource_id: descriptor.resource_id,
             archive_bytes: descriptor.archive_bytes,
+            raw_archive_bytes: descriptor.raw_archive_bytes,
             logical_bytes: descriptor.logical_bytes,
             files: descriptor.files,
             received_bytes: 4,
+            prefix_blake3: *blake3::hash(b"abcd").as_bytes(),
             updated_at_unix: 0,
         };
         fs::write(
@@ -580,10 +739,19 @@ mod tests {
         let descriptor = descriptor_for_archive(&archive, NodeId::random());
 
         let mut state = resume_state(temp.path(), &descriptor).unwrap();
-        let wrong = vec![0; descriptor.archive_bytes as usize];
+        let wrong = vec![0; archive.len() as usize];
         append_chunk(&mut state, &descriptor, &wrong).await.unwrap();
 
-        assert!(complete_partial(&mut state, &descriptor).await.is_err());
+        assert!(
+            complete_partial(
+                &mut state,
+                &descriptor,
+                archive.len(),
+                archive.archive_blake3
+            )
+            .await
+            .is_err()
+        );
         assert!(!state.path.exists());
         assert!(!state.metadata_path.exists());
     }

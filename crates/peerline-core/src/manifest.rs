@@ -45,10 +45,17 @@ pub struct ManifestEntry {
 pub struct TransferDescriptor {
     pub source_id: NodeId,
     pub resource_id: ResourceId,
-    pub archive_bytes: u64,
+    pub archive_bytes: Option<u64>,
+    pub raw_archive_bytes: u64,
     pub logical_bytes: u64,
     pub files: usize,
     pub compression: Compression,
+}
+
+impl TransferDescriptor {
+    pub fn progress_total_bytes(&self) -> u64 {
+        self.archive_bytes.unwrap_or(self.raw_archive_bytes)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

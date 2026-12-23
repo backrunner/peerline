@@ -1,4 +1,4 @@
-use super::codec::WireCodec;
+use super::{codec::WireCodec, stream_behaviour::StreamBehaviour};
 use crate::{
     discovery::{DiscoveryConfig, WebRtcIceServer},
     protocol::LIBP2P_TRANSFER_PROTOCOL,
@@ -32,6 +32,7 @@ mod derived {
         pub(crate) dcutr: dcutr::Behaviour,
         pub(crate) autonat: autonat::v1::Behaviour,
         pub(crate) transfer: request_response::Behaviour<WireCodec>,
+        pub(crate) transfer_stream: StreamBehaviour,
     }
 }
 
@@ -40,9 +41,17 @@ pub(crate) use derived::{TransferBehaviour, TransferBehaviourEvent};
 pub(crate) async fn build_sender_swarm(
     enable_mdns: bool,
     enable_upnp: bool,
+    enable_webrtc: bool,
     webrtc_ice_servers: &[WebRtcIceServer],
 ) -> anyhow::Result<Swarm<TransferBehaviour>> {
-    build_swarm(enable_mdns, enable_upnp, false, webrtc_ice_servers).await
+    build_swarm(
+        enable_mdns,
+        enable_upnp,
+        false,
+        enable_webrtc,
+        webrtc_ice_servers,
+    )
+    .await
 }
 
 pub(crate) async fn build_receiver_swarm(
@@ -50,89 +59,108 @@ pub(crate) async fn build_receiver_swarm(
     enable_upnp: bool,
     webrtc_ice_servers: &[WebRtcIceServer],
 ) -> anyhow::Result<Swarm<TransferBehaviour>> {
-    build_swarm(enable_mdns, enable_upnp, true, webrtc_ice_servers).await
+    build_swarm(enable_mdns, enable_upnp, true, true, webrtc_ice_servers).await
 }
 
 async fn build_swarm(
     enable_mdns: bool,
     enable_upnp: bool,
     server_mode: bool,
+    enable_webrtc: bool,
     webrtc_ice_servers: &[WebRtcIceServer],
 ) -> anyhow::Result<Swarm<TransferBehaviour>> {
-    let webrtc_ice_servers = webrtc_transport_ice_servers(webrtc_ice_servers);
-    let builder = SwarmBuilder::with_new_identity()
-        .with_tokio()
-        .with_tcp(
-            Default::default(),
-            noise::Config::new,
-            yamux::Config::default,
-        )?
-        .with_quic()
-        .with_other_transport(move |key| {
-            let certificate = libp2p_webrtc::tokio::Certificate::generate(&mut rng())
-                .map_err(|err| Box::new(err) as Box<dyn StdError + Send + Sync>)?;
-            Ok(libp2p_webrtc::tokio::Transport::new_with_ice_servers(
-                key.clone(),
-                certificate,
-                webrtc_ice_servers.clone(),
-            ))
-        })?
-        .with_dns()?
-        .with_relay_client(noise::Config::new, yamux::Config::default)?;
+    let make_behaviour = move |key: &libp2p::identity::Keypair,
+                               relay: relay::client::Behaviour|
+          -> Result<TransferBehaviour, Box<dyn StdError + Send + Sync>> {
+        let local_peer_id = key.public().to_peer_id();
+        let mut kad =
+            kad::Behaviour::new(local_peer_id, kad::store::MemoryStore::new(local_peer_id));
+        kad.set_mode(Some(if server_mode {
+            kad::Mode::Server
+        } else {
+            kad::Mode::Client
+        }));
 
-    Ok(builder
-        .with_behaviour(|key, relay| {
-            let local_peer_id = key.public().to_peer_id();
-            let mut kad =
-                kad::Behaviour::new(local_peer_id, kad::store::MemoryStore::new(local_peer_id));
-            kad.set_mode(Some(if server_mode {
-                kad::Mode::Server
+        let protocols = std::iter::once((
+            StreamProtocol::new(LIBP2P_TRANSFER_PROTOCOL),
+            ProtocolSupport::Full,
+        ));
+        let transfer = request_response::Behaviour::with_codec(
+            WireCodec,
+            protocols,
+            request_response::Config::default()
+                .with_request_timeout(Duration::from_secs(30))
+                .with_max_concurrent_streams(16),
+        );
+
+        Ok(TransferBehaviour {
+            kad,
+            mdns: if enable_mdns {
+                Some(mdns::tokio::Behaviour::new(
+                    mdns::Config::default(),
+                    local_peer_id,
+                )?)
             } else {
-                kad::Mode::Client
-            }));
+                None
+            }
+            .into(),
+            upnp: if enable_upnp {
+                Some(upnp::tokio::Behaviour::default())
+            } else {
+                None
+            }
+            .into(),
+            identify: identify::Behaviour::new(identify::Config::new(
+                "/peerline/0.1.0".into(),
+                key.public(),
+            )),
+            ping: ping::Behaviour::default(),
+            rendezvous: rendezvous::client::Behaviour::new(key.clone()),
+            relay,
+            dcutr: dcutr::Behaviour::new(local_peer_id),
+            autonat: autonat::v1::Behaviour::new(local_peer_id, autonat::v1::Config::default()),
+            transfer,
+            transfer_stream: StreamBehaviour::default(),
+        })
+    };
 
-            let protocols = std::iter::once((
-                StreamProtocol::new(LIBP2P_TRANSFER_PROTOCOL),
-                ProtocolSupport::Full,
-            ));
-            let transfer = request_response::Behaviour::with_codec(
-                WireCodec,
-                protocols,
-                request_response::Config::default()
-                    .with_request_timeout(Duration::from_secs(30))
-                    .with_max_concurrent_streams(16),
-            );
-
-            Ok(TransferBehaviour {
-                kad,
-                mdns: if enable_mdns {
-                    Some(mdns::tokio::Behaviour::new(
-                        mdns::Config::default(),
-                        local_peer_id,
-                    )?)
-                } else {
-                    None
-                }
-                .into(),
-                upnp: if enable_upnp {
-                    Some(upnp::tokio::Behaviour::default())
-                } else {
-                    None
-                }
-                .into(),
-                identify: identify::Behaviour::new(identify::Config::new(
-                    "/peerline/0.1.0".into(),
-                    key.public(),
-                )),
-                ping: ping::Behaviour::default(),
-                rendezvous: rendezvous::client::Behaviour::new(key.clone()),
-                relay,
-                dcutr: dcutr::Behaviour::new(local_peer_id),
-                autonat: autonat::v1::Behaviour::new(local_peer_id, autonat::v1::Config::default()),
-                transfer,
-            })
-        })?
-        .build())
+    if enable_webrtc {
+        let webrtc_ice_servers = webrtc_transport_ice_servers(webrtc_ice_servers);
+        Ok(SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                Default::default(),
+                noise::Config::new,
+                yamux::Config::default,
+            )?
+            .with_quic()
+            .with_other_transport(move |key| {
+                let certificate = libp2p_webrtc::tokio::Certificate::generate(&mut rng())
+                    .map_err(|err| Box::new(err) as Box<dyn StdError + Send + Sync>)?;
+                Ok(libp2p_webrtc::tokio::Transport::new_with_ice_servers(
+                    key.clone(),
+                    certificate,
+                    webrtc_ice_servers.clone(),
+                ))
+            })?
+            .with_dns()?
+            .with_relay_client(noise::Config::new, yamux::Config::default)?
+            .with_behaviour(make_behaviour)?
+            .build())
+    } else {
+        Ok(SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                Default::default(),
+                noise::Config::new,
+                yamux::Config::default,
+            )?
+            .with_quic()
+            .with_dns()?
+            .with_relay_client(noise::Config::new, yamux::Config::default)?
+            .with_behaviour(make_behaviour)?
+            .build())
+    }
 }
 
 fn webrtc_transport_ice_servers(

@@ -1,24 +1,24 @@
 use super::{
-    LIBP2P_ROUTE_LABEL, Libp2pSendOptions,
-    behaviour::{TransferBehaviour, TransferBehaviourEvent, build_sender_swarm},
+    LIBP2P_STREAM_ROUTE_LABEL, Libp2pSendOptions, behaviour::build_sender_swarm,
+    stream_behaviour::Libp2pStreamIo,
 };
-use crate::direct::descriptor_for_archive;
-use crate::protocol::{
-    PROTOCOL_VERSION, SecureFrame, WireFrame, encrypt_secure, libp2p_transcript,
+use crate::{
+    archive_io::ChunkSchedule,
+    direct::{
+        AuthenticatedStreamSession, SendOptions, SentTransfer, descriptor_for_archive,
+        descriptor_for_plan, open_authenticated_stream_session,
+    },
+    protocol::libp2p_transcript,
 };
 use futures::StreamExt;
-use libp2p::{
-    PeerId, Swarm,
-    request_response::{Event as RequestResponseEvent, Message as RequestResponseMessage},
-    swarm::SwarmEvent,
+use peerline_core::{
+    ConnectionRoute, PeerlineEvent, TransferDescriptor, TransferId, TransferStage,
 };
-use peerline_core::{ConnectionRoute, PeerlineEvent, TransferId, TransferStage};
-use peerline_crypto::{ChunkAead, ClientHandshake, start_client_login};
-use peerline_transfer::{Archive, create_archive};
+use peerline_transfer::{Archive, TransferPlan};
 use std::time::Duration;
 use tokio::time;
 
-const LIBP2P_REQUEST_ROUND_TRIP_TIMEOUT: Duration = Duration::from_secs(45);
+const LIBP2P_STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn emit_event(
     events: &Option<tokio::sync::mpsc::UnboundedSender<PeerlineEvent>>,
@@ -43,26 +43,6 @@ fn emit_message(
     emit_event(events, PeerlineEvent::Message(message.into()));
 }
 
-fn emit_transfer_started(
-    events: &Option<tokio::sync::mpsc::UnboundedSender<PeerlineEvent>>,
-    id: TransferId,
-    peer: impl Into<String>,
-    files: usize,
-    bytes: u64,
-    resume_offset: u64,
-) {
-    emit_event(
-        events,
-        PeerlineEvent::TransferStarted {
-            id,
-            peer: peer.into(),
-            files,
-            bytes,
-            resume_offset,
-        },
-    );
-}
-
 fn route_label(route: &ConnectionRoute) -> &'static str {
     match route {
         ConnectionRoute::LanDirect => "lan-direct",
@@ -79,22 +59,137 @@ fn route_label(route: &ConnectionRoute) -> &'static str {
     }
 }
 
-pub(crate) async fn send_libp2p(
-    options: Libp2pSendOptions,
-) -> anyhow::Result<crate::direct::SentTransfer> {
-    emit_message(&options.events, "building archive from selected paths");
-    let archive = create_archive(&options.paths, options.compression)?;
+struct DriverGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for DriverGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+pub async fn connect_authenticated_libp2p(
+    options: &Libp2pSendOptions,
+    descriptor: TransferDescriptor,
+    speculative_plan: Option<TransferPlan>,
+) -> anyhow::Result<AuthenticatedStreamSession<Libp2pStreamIo>> {
+    let needs_webrtc = options.addresses.iter().any(|addr| {
+        addr.iter()
+            .any(|p| matches!(p, libp2p::multiaddr::Protocol::WebRTCDirect))
+    });
+    let mut swarm = build_sender_swarm(
+        false,
+        options.enable_upnp,
+        needs_webrtc,
+        &options.webrtc_ice_servers,
+    )
+    .await?;
+
+    let stream_rx = swarm
+        .behaviour_mut()
+        .transfer_stream
+        .open_stream(options.peer_id, options.addresses.clone());
+
+    let mut driver = DriverGuard(Some(tokio::spawn(async move {
+        loop {
+            let _ = swarm.select_next_some().await;
+        }
+    })));
+
+    let route_name = route_label(&options.route);
+    let endpoint_label = format!("{} via {}", options.peer_id, route_name);
+    let lookup_key =
+        peerline_core::NameCode::new(options.name.clone(), options.code.clone()).lookup_key();
+    let transcript = libp2p_transcript(
+        &options.name,
+        &lookup_key,
+        &options.peer_id.to_string(),
+        LIBP2P_STREAM_ROUTE_LABEL,
+    );
+
+    match time::timeout(LIBP2P_STREAM_OPEN_TIMEOUT, async {
+        let (raw_stream, lease) = stream_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("libp2p stream dial cancelled"))?
+            .map_err(|err| anyhow::anyhow!("libp2p stream dial failed: {err}"))?;
+        let io = Libp2pStreamIo::new(raw_stream, lease, driver.0.take());
+        open_authenticated_stream_session(
+            io,
+            endpoint_label,
+            Some(&options.name),
+            &options.code,
+            descriptor,
+            transcript,
+            speculative_plan,
+            ChunkSchedule::Network,
+        )
+        .await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => anyhow::bail!(
+            "timed out opening libp2p stream to {} after {} seconds",
+            options.peer_id,
+            LIBP2P_STREAM_OPEN_TIMEOUT.as_secs()
+        ),
+    }
+}
+
+pub(crate) async fn send_libp2p(options: Libp2pSendOptions) -> anyhow::Result<SentTransfer> {
+    emit_message(&options.events, "scanning selected paths");
+    let paths = options.paths.clone();
+    let compression = options.compression;
+    let plan =
+        tokio::task::spawn_blocking(move || TransferPlan::prepare(&paths, compression)).await??;
     let transfer_id = TransferId::random();
-    send_prebuilt_libp2p(options, &archive, transfer_id).await
+    send_plan_libp2p(options, &plan, transfer_id).await
+}
+
+pub(crate) async fn send_plan_libp2p(
+    options: Libp2pSendOptions,
+    plan: &TransferPlan,
+    transfer_id: TransferId,
+) -> anyhow::Result<SentTransfer> {
+    let descriptor = descriptor_for_plan(
+        &SendOptions {
+            endpoint: "127.0.0.1:0".parse().expect("static endpoint"),
+            name: Some(options.name.clone()),
+            code: options.code.clone(),
+            source_id: options.source_id,
+            paths: Vec::new(),
+            compression: options.compression,
+            events: options.events.clone(),
+        },
+        plan,
+    );
+    emit_stage(
+        &options.events,
+        TransferStage::Connecting(options.route.clone()),
+    );
+    emit_message(
+        &options.events,
+        format!(
+            "dialing {} via {}",
+            options.peer_id,
+            route_label(&options.route)
+        ),
+    );
+    let session =
+        connect_authenticated_libp2p(&options, descriptor.clone(), Some(plan.clone())).await?;
+    session
+        .transfer_plan(plan, &options.events, transfer_id, descriptor)
+        .await
 }
 
 pub(crate) async fn send_prebuilt_libp2p(
     options: Libp2pSendOptions,
     archive: &Archive,
     transfer_id: TransferId,
-) -> anyhow::Result<crate::direct::SentTransfer> {
+) -> anyhow::Result<SentTransfer> {
     let descriptor = descriptor_for_archive(
-        &crate::direct::SendOptions {
+        &SendOptions {
             endpoint: "127.0.0.1:0".parse().expect("static endpoint"),
             name: Some(options.name.clone()),
             code: options.code.clone(),
@@ -117,229 +212,8 @@ pub(crate) async fn send_prebuilt_libp2p(
             route_label(&options.route)
         ),
     );
-
-    let lookup_key =
-        peerline_core::NameCode::new(options.name.clone(), options.code.clone()).lookup_key();
-    let mut swarm =
-        build_sender_swarm(false, options.enable_upnp, &options.webrtc_ice_servers).await?;
-    let route_name = route_label(&options.route);
-    let transcript = libp2p_transcript(
-        &options.name,
-        &lookup_key,
-        &options.peer_id.to_string(),
-        LIBP2P_ROUTE_LABEL,
-    );
-
-    emit_stage(&options.events, TransferStage::Authenticating);
-    let opaque_client = start_client_login(options.code.as_str().as_bytes())?;
-    let client_handshake = ClientHandshake::start();
-
-    let server_intro = match request_round_trip(
-        &mut swarm,
-        options.peer_id,
-        options.addresses.clone(),
-        WireFrame::ClientIntro {
-            version: PROTOCOL_VERSION,
-            name: Some(options.name.clone()),
-            descriptor: descriptor.clone(),
-            opaque_request: opaque_client.request.clone(),
-            client_hello: client_handshake.hello.clone(),
-        },
-    )
-    .await?
-    {
-        WireFrame::ServerIntro {
-            version,
-            resume_offset,
-            opaque_response,
-            server_hello,
-        } if version == PROTOCOL_VERSION => (resume_offset, opaque_response, server_hello),
-        WireFrame::ServerIntro { version, .. } | WireFrame::UnsupportedIntro { version } => {
-            anyhow::bail!(crate::protocol::version_mismatch_message(version))
-        }
-        WireFrame::Error { message } => anyhow::bail!("{message}"),
-        other => anyhow::bail!("unexpected libp2p handshake response: {other:?}"),
-    };
-    if server_intro.0 > descriptor.archive_bytes {
-        anyhow::bail!("receiver requested resume offset beyond archive size");
-    }
-    let opaque_finish = opaque_client.finish(options.code.as_str().as_bytes(), &server_intro.1)?;
-    let (client_kem, session_keys) =
-        client_handshake.finish(&server_intro.2, &opaque_finish.session_key, &transcript)?;
-
-    match request_round_trip(
-        &mut swarm,
-        options.peer_id,
-        options.addresses.clone(),
-        WireFrame::ClientFinish {
-            opaque_finalization: opaque_finish.finalization,
-            client_kem,
-        },
-    )
-    .await?
-    {
-        WireFrame::Ack => {}
-        WireFrame::Error { message } => anyhow::bail!("{message}"),
-        other => anyhow::bail!("unexpected libp2p finish response: {other:?}"),
-    }
-    let mut aead = ChunkAead::new(session_keys.send_key, *b"pl01");
-    emit_transfer_started(
-        &options.events,
-        transfer_id,
-        options.peer_id.to_string(),
-        descriptor.files,
-        descriptor.archive_bytes,
-        server_intro.0,
-    );
-    if server_intro.0 > 0 {
-        emit_message(
-            &options.events,
-            format!("resuming at {} bytes", server_intro.0),
-        );
-    }
-    emit_stage(&options.events, TransferStage::Transferring);
-    let mut sequence = 0u64;
-    let mut chunks = crate::archive_io::prefetch(archive, server_intro.0)?;
-    let mut bytes_sent = server_intro.0;
-    send_secure_request(
-        &mut swarm,
-        &options,
-        &mut aead,
-        &mut sequence,
-        SecureFrame::Header {
-            compression: archive.compression,
-        },
-    )
-    .await?;
-
-    let mut progress = crate::progress::Progress::default();
-    while bytes_sent < descriptor.archive_bytes {
-        let bytes = chunks
-            .recv()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("archive reader stopped early"))??;
-        bytes_sent += bytes.len() as u64;
-        send_secure_request(
-            &mut swarm,
-            &options,
-            &mut aead,
-            &mut sequence,
-            SecureFrame::ArchiveChunk { bytes },
-        )
-        .await?;
-        progress.report(
-            &options.events,
-            transfer_id,
-            bytes_sent,
-            descriptor.archive_bytes,
-        );
-    }
-
-    send_secure_request(
-        &mut swarm,
-        &options,
-        &mut aead,
-        &mut sequence,
-        SecureFrame::Done,
-    )
-    .await?;
-    emit_stage(&options.events, TransferStage::Complete);
-
-    Ok(crate::direct::SentTransfer {
-        endpoint: format!("{} via {}", options.peer_id, route_name),
-        files: descriptor.files,
-        bytes: archive.manifest.total_bytes,
-    })
-}
-
-async fn send_secure_request(
-    swarm: &mut Swarm<TransferBehaviour>,
-    options: &Libp2pSendOptions,
-    aead: &mut ChunkAead,
-    sequence: &mut u64,
-    frame: SecureFrame,
-) -> anyhow::Result<()> {
-    let encrypted = encrypt_secure(aead, sequence, &frame)?;
-    match request_round_trip(
-        swarm,
-        options.peer_id,
-        options.addresses.clone(),
-        WireFrame::Secure(encrypted),
-    )
-    .await?
-    {
-        WireFrame::Ack => Ok(()),
-        WireFrame::Error { message } => anyhow::bail!("{message}"),
-        other => anyhow::bail!("unexpected libp2p secure response: {other:?}"),
-    }
-}
-
-async fn request_round_trip(
-    swarm: &mut Swarm<TransferBehaviour>,
-    peer: PeerId,
-    addresses: Vec<libp2p::Multiaddr>,
-    request: WireFrame,
-) -> anyhow::Result<WireFrame> {
-    let request_id = swarm
-        .behaviour_mut()
-        .transfer
-        .send_request_with_addresses(&peer, request, addresses);
-
-    match time::timeout(LIBP2P_REQUEST_ROUND_TRIP_TIMEOUT, async {
-        loop {
-            match swarm.select_next_some().await {
-                SwarmEvent::Behaviour(TransferBehaviourEvent::Transfer(
-                    RequestResponseEvent::Message {
-                        peer: message_peer,
-                        message:
-                            RequestResponseMessage::Response {
-                                request_id: response_id,
-                                response,
-                            },
-                        ..
-                    },
-                )) if message_peer == peer && response_id == request_id => {
-                    return Ok(response);
-                }
-                SwarmEvent::Behaviour(TransferBehaviourEvent::Transfer(
-                    RequestResponseEvent::OutboundFailure {
-                        peer: failed_peer,
-                        request_id: failed_id,
-                        error,
-                        ..
-                    },
-                )) if failed_peer == peer && failed_id == request_id => {
-                    anyhow::bail!("libp2p request failed: {error}");
-                }
-                SwarmEvent::Behaviour(TransferBehaviourEvent::Transfer(
-                    RequestResponseEvent::InboundFailure { .. }
-                    | RequestResponseEvent::ResponseSent { .. }
-                    | RequestResponseEvent::Message {
-                        message: RequestResponseMessage::Request { .. },
-                        ..
-                    },
-                )) => {}
-                SwarmEvent::Behaviour(TransferBehaviourEvent::Dcutr(event)) => {
-                    tracing::debug!(?event, "dcutr event while waiting for response");
-                }
-                SwarmEvent::Behaviour(TransferBehaviourEvent::Relay(event)) => {
-                    tracing::debug!(?event, "relay event while waiting for response");
-                }
-                SwarmEvent::Behaviour(TransferBehaviourEvent::Rendezvous(event)) => {
-                    tracing::debug!(?event, "rendezvous event while waiting for response");
-                }
-                _ => {}
-            }
-        }
-    })
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => {
-            anyhow::bail!(
-                "libp2p request timed out after {} seconds",
-                LIBP2P_REQUEST_ROUND_TRIP_TIMEOUT.as_secs()
-            )
-        }
-    }
+    let session = connect_authenticated_libp2p(&options, descriptor.clone(), None).await?;
+    session
+        .transfer_archive(archive, &options.events, transfer_id, descriptor)
+        .await
 }

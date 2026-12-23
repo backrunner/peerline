@@ -155,6 +155,7 @@ async fn libp2p_roundtrip_works_without_direct_endpoints() {
         tor_onion_endpoints: vec![],
         i2p_endpoints: vec![],
         events: None,
+        auth: None,
     }));
 
     let candidate = time::timeout(Duration::from_secs(60), async {
@@ -258,6 +259,7 @@ async fn libp2p_roundtrip_can_discover_through_configured_rendezvous_peer() {
         tor_onion_endpoints: vec![],
         i2p_endpoints: vec![],
         events: None,
+        auth: None,
     }));
 
     let candidate = time::timeout(Duration::from_secs(60), async {
@@ -369,6 +371,7 @@ async fn libp2p_resumes_after_sender_disconnects_mid_transfer() {
         tor_onion_endpoints: vec![],
         i2p_endpoints: vec![],
         events: Some(events),
+        auth: None,
     }));
 
     let candidate = time::timeout(Duration::from_secs(60), async {
@@ -503,4 +506,202 @@ async fn libp2p_resumes_after_sender_disconnects_mid_transfer() {
             ..
         } if *resume_offset > 0
     )));
+}
+
+#[tokio::test]
+async fn persistent_libp2p_receiver_handles_multiple_consecutive_stream_transfers() {
+    let temp = tempfile::tempdir().unwrap();
+    let src_dir = temp.path().join("src");
+    let dst_dir = temp.path().join("dst");
+    std::fs::create_dir(&src_dir).unwrap();
+    std::fs::create_dir(&dst_dir).unwrap();
+    std::fs::write(src_dir.join("batch1.txt"), "first persistent batch").unwrap();
+    let second_payload = vec![0x42u8; 320 * 1024];
+    std::fs::write(src_dir.join("batch2.bin"), &second_payload).unwrap();
+
+    let (name, code) = test_identity();
+    let (bootstrap_peer, bootstrap_handle) = spawn_bootstrap_peer().await;
+    let discovery = DiscoveryConfig {
+        min_candidate_diversity: 1,
+        lookup_timeout: Duration::from_secs(5),
+        enable_mdns: false,
+        enable_upnp: false,
+        enable_natpmp_pcp: false,
+        enable_quic: true,
+        enable_dcutr: true,
+        enable_turn: false,
+        enable_public_tunnels: false,
+        enable_tor: false,
+        enable_i2p: false,
+        i2p_sam: SocketAddr::from(([127, 0, 0, 1], 7656)),
+        tor_socks_proxy: SocketAddr::from(([127, 0, 0, 1], 9050)),
+        allow_loopback_endpoints: false,
+        allow_relay_data_fallback: false,
+        bootstrap_peers: vec![bootstrap_peer],
+        relay_peers: vec![],
+        libp2p_rendezvous_peers: vec![],
+        webrtc_ice_servers: vec![],
+        rendezvous: RendezvousConfig::disabled(),
+    };
+
+    let mut receiver = super::Libp2pReceiver::bind(
+        Libp2pRecvOptions {
+            name: name.clone(),
+            code: code.clone(),
+            direct_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            destination: dst_dir.clone(),
+            overwrite: false,
+            discovery: discovery.clone(),
+            public_tunnel_endpoints: vec![],
+            tor_onion_endpoints: vec![],
+            i2p_endpoints: vec![],
+            events: None,
+            auth: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let recv_task = tokio::spawn(async move {
+        let first = receiver.recv_next().await.unwrap();
+        let second = receiver.recv_next().await.unwrap();
+        time::sleep(Duration::from_millis(25)).await;
+        receiver.shutdown().await;
+        (first, second)
+    });
+
+    let candidate = time::timeout(Duration::from_secs(30), async {
+        loop {
+            let candidates =
+                crate::discovery::discover_peer_candidates(&name, &code, discovery.clone())
+                    .await
+                    .unwrap();
+            if let Some(c) = candidates
+                .into_iter()
+                .find(|c| !matches!(c.route, RouteKind::LanDirect | RouteKind::PublicDirect))
+            {
+                break c;
+            }
+            time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("expected libp2p candidate");
+
+    let peer_id = candidate.peer_id.parse().unwrap();
+    let addresses: Vec<libp2p::Multiaddr> = candidate
+        .addresses
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect();
+    let route = candidate.route.connection_route();
+
+    for file_name in ["batch1.txt", "batch2.bin"] {
+        send_libp2p(Libp2pSendOptions {
+            peer_id,
+            addresses: addresses.clone(),
+            name: name.clone(),
+            code: code.clone(),
+            source_id: NodeId::random(),
+            paths: vec![src_dir.join(file_name)],
+            compression: Compression::Auto,
+            route: route.clone(),
+            enable_upnp: false,
+            webrtc_ice_servers: vec![],
+            events: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    let (first_rx, second_rx) = recv_task.await.unwrap();
+    bootstrap_handle.abort();
+    assert_eq!(first_rx.files, 1);
+    assert_eq!(second_rx.files, 1);
+    assert_eq!(
+        std::fs::read_to_string(dst_dir.join("batch1.txt")).unwrap(),
+        "first persistent batch"
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("batch2.bin")).unwrap(),
+        second_payload
+    );
+}
+
+#[tokio::test]
+async fn active_stream_lease_prevents_idle_connection_teardown() {
+    use super::stream_behaviour::{Libp2pStreamIo, StreamBehaviour, StreamBehaviourEvent};
+    use libp2p::{SwarmBuilder, noise, swarm::SwarmEvent, yamux};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let build_short_idle_swarm = || {
+        SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                Default::default(),
+                noise::Config::new,
+                yamux::Config::default,
+            )
+            .unwrap()
+            .with_behaviour(|_| StreamBehaviour::default())
+            .unwrap()
+            .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_millis(120)))
+            .build()
+    };
+
+    let mut server = build_short_idle_swarm();
+    let mut client = build_short_idle_swarm();
+    server
+        .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .unwrap();
+    let listen_addr = loop {
+        if let SwarmEvent::NewListenAddr { address, .. } = server.select_next_some().await {
+            break address;
+        }
+    };
+    let server_peer = *server.local_peer_id();
+    let stream_rx = client
+        .behaviour_mut()
+        .open_stream(server_peer, vec![listen_addr]);
+
+    let (inbound_tx, inbound_rx) = tokio::sync::oneshot::channel::<Libp2pStreamIo>();
+    let server_driver = tokio::spawn(async move {
+        let mut inbound_tx = Some(inbound_tx);
+        loop {
+            if let SwarmEvent::Behaviour(StreamBehaviourEvent::InboundStream {
+                stream, lease, ..
+            }) = server.select_next_some().await
+                && let Some(tx) = inbound_tx.take()
+            {
+                let _ = tx.send(Libp2pStreamIo::new(stream, lease, None));
+            }
+        }
+    });
+    let client_driver = tokio::spawn(async move {
+        loop {
+            let _ = client.select_next_some().await;
+        }
+    });
+
+    let (out_stream, out_lease) = stream_rx.await.unwrap().unwrap();
+    let mut client_io = Libp2pStreamIo::new(out_stream, out_lease, Some(client_driver));
+    let mut server_io = inbound_rx.await.unwrap();
+
+    client_io.write_all(b"ping").await.unwrap();
+    client_io.flush().await.unwrap();
+    let mut ping_buf = [0u8; 4];
+    server_io.read_exact(&mut ping_buf).await.unwrap();
+    assert_eq!(&ping_buf, b"ping");
+
+    // Pause for 3x `idle_connection_timeout` (360ms > 120ms) while `StreamLease` is held.
+    time::sleep(Duration::from_millis(360)).await;
+
+    client_io.write_all(b"still-alive").await.unwrap();
+    client_io.flush().await.unwrap();
+    let mut alive_buf = [0u8; 11];
+    server_io.read_exact(&mut alive_buf).await.unwrap();
+    assert_eq!(&alive_buf, b"still-alive");
+
+    server_driver.abort();
 }

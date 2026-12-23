@@ -1,7 +1,9 @@
 use super::{
-    I2P_ROUTE_LABEL, PublicTunnelSession, bind_public_tunnel_listener, open_websocket_session,
+    AuthenticatedTunnelSession, BoxedTransportIo, I2P_ROUTE_LABEL, bind_public_tunnel_listener,
+    open_websocket_session,
 };
 use peerline_core::TransferId;
+use peerline_transfer::TransferPlan;
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -72,7 +74,7 @@ pub async fn bind_i2p_listener() -> anyhow::Result<(TcpListener, SocketAddr)> {
 
 pub async fn i2p_sam_available(sam_addr: SocketAddr) -> bool {
     matches!(
-        time::timeout(Duration::from_secs(2), SamControl::connect(sam_addr)).await,
+        time::timeout(Duration::from_millis(400), SamControl::connect(sam_addr)).await,
         Ok(Ok(_))
     )
 }
@@ -121,7 +123,8 @@ pub(super) async fn open_i2p_session(
     name: Option<&peerline_core::HumanName>,
     code: &peerline_core::HumanCode,
     descriptor: peerline_core::TransferDescriptor,
-) -> anyhow::Result<PublicTunnelSession<tokio::net::TcpStream>> {
+    speculative_plan: Option<TransferPlan>,
+) -> anyhow::Result<AuthenticatedTunnelSession> {
     let url = reqwest::Url::parse(&endpoint)?;
     let host = url
         .host_str()
@@ -144,10 +147,20 @@ pub(super) async fn open_i2p_session(
     let session_keepalive = session_control.into_stream();
     let mut connect_control = SamControl::connect(sam_addr).await?;
     let stream = connect_control.stream_connect(&id, &host, port).await?;
-    let (stream, _) = client_async(&endpoint, stream).await?;
-    let mut session =
-        open_websocket_session(stream, endpoint, name, code, descriptor, I2P_ROUTE_LABEL).await?;
-    session.transport_control = Some(session_keepalive);
+    let _ = stream.set_nodelay(true);
+    let io: BoxedTransportIo = Box::pin(stream);
+    let (stream, _) = client_async(&endpoint, io).await?;
+    let mut session = open_websocket_session(
+        stream,
+        endpoint,
+        name,
+        code,
+        descriptor,
+        I2P_ROUTE_LABEL,
+        speculative_plan,
+    )
+    .await?;
+    session.set_transport_control(session_keepalive);
     Ok(session)
 }
 
@@ -163,6 +176,7 @@ struct SamDestination {
 impl SamControl {
     async fn connect(addr: SocketAddr) -> anyhow::Result<Self> {
         let stream = tokio::net::TcpStream::connect(addr).await?;
+        let _ = stream.set_nodelay(true);
         let mut control = Self {
             stream: Some(BufReader::new(stream)),
         };
